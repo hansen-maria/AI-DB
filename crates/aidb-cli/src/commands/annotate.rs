@@ -18,7 +18,7 @@ use crate::commands::download::{
     base_name, check_targets, ensure_downloadable, human_bytes, result_path, save_all, SavedFile,
 };
 use crate::commands::job::{self, Display};
-use crate::commands::submit::upload_bar;
+use crate::commands::submit::Uploader;
 use crate::error::{CliError, Result};
 use crate::fasta;
 use crate::output::print_json;
@@ -92,15 +92,11 @@ pub async fn run(client: &Client, args: AnnotateArgs<'_>) -> Result<()> {
     let human = args.output == OutputFormat::Human;
     let show_progress = human && !args.quiet && io::stderr().is_terminal();
 
-    // 2. Submit one job per file
+    // 2. Submit one job per file (waiting for a free slot if the server
+    //    limits active jobs per owner)
+    let uploader = Uploader::new(client, show_progress, human && !args.quiet).await;
     for index in 0..items.len() {
-        let file = &checked[index];
-        let bar = upload_bar(file, show_progress);
-        let progress = bar.clone();
-        let result = client
-            .submit_fasta(&file.path, None, move |bytes| progress.inc(bytes))
-            .await;
-        bar.finish_and_clear();
+        let result = uploader.submit(&checked[index], None).await;
         match result {
             Ok(created) => items[index].job_id = Some(created.job_id),
             Err(error) => {

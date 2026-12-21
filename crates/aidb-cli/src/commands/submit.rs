@@ -1,8 +1,13 @@
 //! `aidb submit <FASTA>…` – upload protein FASTA files as new jobs.
+//!
+//! The upload helper is shared with `aidb annotate`: before each upload it
+//! waits until the server's limit of active jobs per owner leaves room.
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
+use std::time::Duration;
 
+use aidb_client::types::JobCreateResponse;
 use aidb_client::Client;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::Serialize;
@@ -50,17 +55,13 @@ pub async fn run(client: &Client, options: SubmitOptions<'_>) -> Result<()> {
 
     let human = options.output == OutputFormat::Human;
     let show_progress = human && !options.quiet && io::stderr().is_terminal();
+    let uploader = Uploader::new(client, show_progress, !options.quiet).await;
     let mut submitted = Vec::with_capacity(checked.len());
     let mut first_error: Option<aidb_client::Error> = None;
 
     for file in &checked {
         let display = file.path.display().to_string();
-        let bar = upload_bar(file, show_progress);
-        let progress = bar.clone();
-        let outcome = client
-            .submit_fasta(&file.path, options.name, move |bytes| progress.inc(bytes))
-            .await;
-        bar.finish_and_clear();
+        let outcome = uploader.submit(file, options.name).await;
 
         match outcome {
             Ok(created) => {
@@ -122,6 +123,81 @@ pub async fn run(client: &Client, options: SubmitOptions<'_>) -> Result<()> {
             failed: checked.len() - ok.len(),
             total: checked.len(),
         }),
+    }
+}
+
+/// Retries of an upload rejected with 429 (job limit or rate limit).
+const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+
+/// Pause before retrying a 429 when the server reports no job limit.
+const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(15);
+
+/// Uploads files one after another while respecting the server's limit of
+/// active jobs per owner (`limits.max_active_jobs` in `/api/health`).
+pub struct Uploader<'a> {
+    client: &'a Client,
+    /// `None`: no limit, or a server that does not report one
+    limit: Option<usize>,
+    show_progress: bool,
+    /// Print a note while waiting for a free slot
+    notify: bool,
+}
+
+impl<'a> Uploader<'a> {
+    pub async fn new(client: &'a Client, show_progress: bool, notify: bool) -> Self {
+        // Without the limit uploads simply go ahead; a 429 is retried below
+        let limit = client.max_active_jobs().await.ok().flatten();
+        Self {
+            client,
+            limit,
+            show_progress,
+            notify,
+        }
+    }
+
+    /// Waits for a free job slot, then uploads `file` as a new job.
+    pub async fn submit(
+        &self,
+        file: &CheckedFile,
+        name: Option<&str>,
+    ) -> aidb_client::Result<JobCreateResponse> {
+        let mut retries = 0;
+        loop {
+            if let Some(limit) = self.limit {
+                let mut notified = false;
+                let notify = self.notify;
+                self.client
+                    .wait_for_job_slot(limit, |active| {
+                        if notify && !notified {
+                            eprintln!(
+                                "waiting for a free job slot ({active} of {limit} jobs active)…"
+                            );
+                            notified = true;
+                        }
+                    })
+                    .await?;
+            }
+
+            let bar = upload_bar(file, self.show_progress);
+            let progress = bar.clone();
+            let result = self
+                .client
+                .submit_fasta(&file.path, name, move |bytes| progress.inc(bytes))
+                .await;
+            bar.finish_and_clear();
+
+            match result {
+                // Another upload took the slot in the meantime, or the per-IP
+                // rate limit applies: wait and try again
+                Err(error) if error.status() == Some(429) && retries < MAX_RATE_LIMIT_RETRIES => {
+                    retries += 1;
+                    if self.limit.is_none() {
+                        tokio::time::sleep(RATE_LIMIT_PAUSE).await;
+                    }
+                }
+                other => return other,
+            }
+        }
     }
 }
 

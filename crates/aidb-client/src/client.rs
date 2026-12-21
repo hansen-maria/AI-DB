@@ -34,6 +34,11 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Longest server error text passed on to the user.
 const MAX_DETAIL_CHARS: usize = 300;
 
+/// Polling while waiting for a free job slot (see `Client::wait_for_job_slot`).
+const SLOT_POLL_INITIAL: Duration = Duration::from_secs(5);
+const SLOT_POLL_MAX: Duration = Duration::from_secs(30);
+const SLOT_POLL_MAX_RETRIES: u32 = 5;
+
 /// Result file formats of `GET /api/job/{job_id}/download/{format}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResultFormat {
@@ -262,6 +267,56 @@ impl Client {
             .request(self.http.get(url.clone()), Auth::Owner)
             .query(query);
         self.send_json(&url, request).await
+    }
+
+    /// Number of the configured owner's jobs that are pending or processing
+    /// (two cheap list requests).
+    pub async fn active_job_count(&self) -> Result<usize> {
+        let mut total = 0;
+        for status in ["pending", "processing"] {
+            let query = ListJobsQuery {
+                per_page: Some(1),
+                status: Some(status.to_string()),
+                ..ListJobsQuery::default()
+            };
+            total += self.list_jobs(&query).await?.pagination.total_items;
+        }
+        Ok(total)
+    }
+
+    /// The server's limit of active jobs per owner, from `/api/health`.
+    /// `None` when the server has no limit or does not report one.
+    pub async fn max_active_jobs(&self) -> Result<Option<usize>> {
+        Ok(self.health().await?.limits.and_then(|l| l.max_active_jobs))
+    }
+
+    /// Waits until the configured owner has fewer than `limit` active jobs,
+    /// so the next upload is not rejected with 429. `on_wait` is called with
+    /// the number of active jobs whenever the limit is still reached.
+    ///
+    /// Temporary failures while checking are retried like in
+    /// [`Client::wait_for_job`].
+    pub async fn wait_for_job_slot<F>(&self, limit: usize, mut on_wait: F) -> Result<()>
+    where
+        F: FnMut(usize),
+    {
+        let mut interval = SLOT_POLL_INITIAL;
+        let mut failures = 0;
+        loop {
+            match self.active_job_count().await {
+                Ok(active) if active < limit => return Ok(()),
+                Ok(active) => {
+                    failures = 0;
+                    on_wait(active);
+                }
+                Err(error) if error.is_temporary() && failures < SLOT_POLL_MAX_RETRIES => {
+                    failures += 1;
+                }
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(interval).await;
+            interval = interval.mul_f64(1.5).min(SLOT_POLL_MAX);
+        }
     }
 
     /// `GET /api/job/{job_id}/download/{format}` – streams the result file of
