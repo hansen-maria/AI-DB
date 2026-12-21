@@ -3,6 +3,7 @@
 //! ============================================================================
 
 pub mod annotation;
+pub mod bakta_api;
 pub mod fasta;
 pub mod ingest;
 

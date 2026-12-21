@@ -28,6 +28,7 @@ dependencies = [
  "flate2",
  "md5",
  "parking_lot",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

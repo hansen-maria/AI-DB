@@ -23,6 +23,9 @@ serde_json = "1"
 # Database
 rusqlite = { version = "0.38.0", features = ["bundled"] }
 
+# HTTP client for the Bakta Web API (server-side Bakta runs; rustls, no OpenSSL)
+reqwest = { workspace = true }
+
 # Utilities
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
