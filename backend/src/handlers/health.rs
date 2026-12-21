@@ -60,6 +60,7 @@ pub async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
             max_active_jobs: state.max_active_jobs(),
             max_upload_bytes: MAX_UPLOAD_SIZE as u64,
         }),
+        forwarding: None,
     })
 }
 

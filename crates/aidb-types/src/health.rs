@@ -27,6 +27,21 @@ pub struct HealthCheckResponse {
     /// `None` when talking to a server that predates this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<ServiceLimits>,
+    /// Which forwardings the server can run itself
+    /// (`POST /api/job/{id}/bakta/run`). `None` when talking to a server that
+    /// predates server-side forwarding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarding: Option<ForwardingInfo>,
+}
+
+/// Server-side forwarding of unmatched sequences (part of `HealthCheckResponse`)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ForwardingInfo {
+    /// Plain Bakta (`workflow: "bakta"`) is available
+    pub bakta: bool,
+    /// Bakta + Baktfold (`workflow: "baktfold"`) is available for protein input
+    pub baktfold: bool,
 }
 
 /// Limits a client should respect (part of `HealthCheckResponse`)

@@ -3,6 +3,8 @@
 //!
 //! Shared by the web download (`Content-Disposition`) and the CLI, so a result
 //! gets the same name either way: `<base>[_filtered]_annotations.<ext>`.
+//! Result files of a forwarding (Bakta, Baktfold) are named
+//! `<base>_<tool>[_<part>].<ext>`.
 //! ============================================================================
 
 /// Safe base name for result files, derived from a job or input file name.
@@ -49,6 +51,32 @@ pub fn result_file_name(base: &str, filtered: bool, extension: &str) -> String {
     format!("{base}{suffix}_annotations.{extension}")
 }
 
+/// File name of a forwarding result file, from the Bakta result file kind:
+///
+/// * `json` → `<base>_bakta.json`, `tsv` → `<base>_bakta.tsv`
+/// * `hypotheticals_tsv` → `<base>_bakta_hypotheticals.tsv`
+///
+/// `tool` is `bakta` or `baktfold`. Only ASCII letters, digits and `_` of the
+/// kind are kept, so a server cannot smuggle a path into the name.
+pub fn forwarding_file_name(base: &str, tool: &str, kind: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let tool = clean(tool);
+    let kind = clean(kind);
+    let kind = kind.trim_matches('_');
+    match kind.rsplit_once('_') {
+        Some((part, ext)) if !part.is_empty() && !ext.is_empty() => {
+            format!("{base}_{tool}_{part}.{ext}")
+        }
+        _ if kind.is_empty() => format!("{base}_{tool}.dat"),
+        _ => format!("{base}_{tool}.{kind}"),
+    }
+}
+
 fn strip_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
     let cut = s.len().checked_sub(suffix.len())?;
     (s.is_char_boundary(cut) && s[cut..].eq_ignore_ascii_case(suffix)).then(|| &s[..cut])
@@ -78,6 +106,27 @@ mod tests {
         assert_eq!(result_base_name(""), "results");
         assert_eq!(result_base_name("Stämme.faa"), "St_mme");
         assert_eq!(result_base_name("x\";evil=1.faa"), "x__evil_1");
+    }
+
+    #[test]
+    fn forwarding_file_names_follow_the_result_kind() {
+        assert_eq!(
+            forwarding_file_name("proteins", "bakta", "json"),
+            "proteins_bakta.json"
+        );
+        assert_eq!(
+            forwarding_file_name("proteins", "bakta", "hypotheticals_tsv"),
+            "proteins_bakta_hypotheticals.tsv"
+        );
+        assert_eq!(
+            forwarding_file_name("proteins", "baktfold", "TSVHypothetical"),
+            "proteins_baktfold.tsvhypothetical"
+        );
+        assert_eq!(
+            forwarding_file_name("p", "bakta", "../../etc/passwd"),
+            "p_bakta.etcpasswd"
+        );
+        assert_eq!(forwarding_file_name("p", "bakta", "__"), "p_bakta.dat");
     }
 
     #[test]

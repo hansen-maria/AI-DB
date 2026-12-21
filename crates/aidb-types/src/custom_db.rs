@@ -254,7 +254,7 @@ pub struct IngestCustomAnnotationsRequest {
 }
 
 /// Response body for POST /api/job/{job_id}/bakta/ingest
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct IngestCustomAnnotationsResponse {
     /// New sequences added to the AI-DB annotations DB

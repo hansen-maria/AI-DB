@@ -54,20 +54,25 @@ pub mod stats;
 pub const API_VERSION: u32 = 1;
 
 pub use auth::AuthTokenResponse;
-pub use bakta::{BaktaJobStateResponse, SaveBaktaJobRequest, SaveBaktaJobResponse, StoredBaktaJob};
+pub use bakta::{
+    BaktaJobStateResponse, BaktaRunRequest, SaveBaktaJobRequest, SaveBaktaJobResponse,
+    StoredBaktaJob, BAKTA_ORIGIN_BROWSER, BAKTA_ORIGIN_SERVER, BAKTA_STATUS_ERROR,
+    BAKTA_STATUS_INIT, BAKTA_STATUS_RUNNING, BAKTA_STATUS_SUCCESSFUL, BAKTA_WORKFLOW_BAKTA,
+    BAKTA_WORKFLOW_BAKTFOLD,
+};
 pub use custom_db::{
     CustomAnnotationEntry, IngestCustomAnnotationsRequest, IngestCustomAnnotationsResponse,
 };
 pub use error::ErrorResponse;
 pub use health::{
-    AidbDbInfo, BakrepDbHealth, BakrepDbInfo, BaktaDbHealth, DbInfoResponse, HealthCheckResponse,
-    ServiceLimits,
+    AidbDbInfo, BakrepDbHealth, BakrepDbInfo, BaktaDbHealth, DbInfoResponse, ForwardingInfo,
+    HealthCheckResponse, ServiceLimits,
 };
 pub use job::{
     BulkDeleteRequest, BulkDeleteResponse, JobCreateResponse, JobResponse, JobStatus, JobSummary,
     RenameJobRequest,
 };
-pub use naming::{result_base_name, result_file_name};
+pub use naming::{forwarding_file_name, result_base_name, result_file_name};
 pub use pagination::{
     GetJobQuery, JobViewResponse, ListJobsQuery, PaginatedJobResponse, PaginatedJobsResponse,
     PaginationInfo, SequenceFilterQuery, DEFAULT_PER_PAGE, MAX_PER_PAGE,

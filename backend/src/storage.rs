@@ -558,6 +558,12 @@ pub fn load_bakta_job(
                 result_json: row.get(8)?,
                 workflow_mode: row.get(9)?,
                 workflow_stage: row.get(10)?,
+                origin: crate::models::BAKTA_ORIGIN_BROWSER.to_string(),
+                submitted_count: None,
+                error_message: None,
+                contribute: None,
+                recheck: None,
+                ingest: None,
                 created_at: row.get(11)?,
                 updated_at: row.get(12)?,
             })
