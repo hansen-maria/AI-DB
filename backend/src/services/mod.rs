@@ -4,6 +4,7 @@
 
 pub mod annotation;
 pub mod bakta_api;
+pub mod bakta_results;
 pub mod fasta;
 pub mod ingest;
 
