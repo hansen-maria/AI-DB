@@ -23,6 +23,23 @@ pub struct HealthCheckResponse {
     /// `None` when talking to a server that predates this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bakrep_db: Option<BakrepDbHealth>,
+    /// Limits of this server, so clients can stay below them.
+    /// `None` when talking to a server that predates this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<ServiceLimits>,
+}
+
+/// Limits a client should respect (part of `HealthCheckResponse`)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ServiceLimits {
+    /// Maximum number of jobs per owner that may be pending or processing at
+    /// the same time; further uploads are answered with HTTP 429.
+    /// `None` = no limit.
+    #[serde(default)]
+    pub max_active_jobs: Option<usize>,
+    /// Largest accepted upload in bytes
+    pub max_upload_bytes: u64,
 }
 
 /// BakRep DB Health Check Response

@@ -14,7 +14,7 @@ use std::{
     },
 };
 
-use crate::models::JobResponse;
+use crate::models::{JobResponse, JobStatus};
 use crate::storage;
 
 /// Default path for jobs database
@@ -26,6 +26,38 @@ const DEFAULT_KPI_DB: &str = "/kpi-db/kpi.db";
 
 /// Default path for the BakRep DB (read-only)
 const DEFAULT_BAKREP_DB: &str = "/bakrep-db/bakrep.db";
+
+/// Default for `AI_DB_MAX_ACTIVE_JOBS`: jobs per owner that may be pending or
+/// processing at the same time.
+const DEFAULT_MAX_ACTIVE_JOBS: usize = 10;
+
+/// Reads the per-owner job limit: unset → default, `0`/`off`/`none` → no
+/// limit, invalid → default (with a warning).
+fn parse_job_limit(raw: Option<&str>) -> Option<usize> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_MAX_ACTIVE_JOBS);
+    };
+    if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "none") {
+        return None;
+    }
+    match raw.parse::<usize>() {
+        Ok(n) => Some(n),
+        Err(_) => {
+            tracing::warn!(
+                "Invalid AI_DB_MAX_ACTIVE_JOBS '{raw}', using {DEFAULT_MAX_ACTIVE_JOBS}"
+            );
+            Some(DEFAULT_MAX_ACTIVE_JOBS)
+        }
+    }
+}
+
+/// Number of jobs of `owner_id` that are pending or processing.
+fn count_active_jobs(jobs: &HashMap<String, JobResponse>, owner_id: &str) -> usize {
+    jobs.values()
+        .filter(|job| job.owner_id.as_deref() == Some(owner_id))
+        .filter(|job| matches!(job.status, JobStatus::Pending | JobStatus::Processing))
+        .count()
+}
 
 /// Application state shared across all handlers
 #[derive(Clone)]
@@ -50,6 +82,9 @@ pub struct AppState {
     bakrep_db_path: Option<PathBuf>,
     /// Set once the provenance/status schema was ensured on the annotations DB
     custom_schema_ready: Arc<AtomicBool>,
+    /// Jobs per owner that may be pending or processing at the same time
+    /// (`AI_DB_MAX_ACTIVE_JOBS`); `None` = no limit.
+    max_active_jobs: Option<usize>,
 }
 
 impl AppState {
@@ -214,6 +249,12 @@ impl AppState {
 
         tracing::info!("Loaded {} existing jobs from database", job_count);
 
+        let max_active_jobs = parse_job_limit(env::var("AI_DB_MAX_ACTIVE_JOBS").ok().as_deref());
+        match max_active_jobs {
+            Some(limit) => tracing::info!("At most {limit} active jobs per owner"),
+            None => tracing::info!("No limit for active jobs per owner"),
+        }
+
         let state = Self {
             jobs: Arc::new(RwLock::new(jobs_map)),
             bakta_db_path,
@@ -222,6 +263,7 @@ impl AppState {
             custom_annotations_db_path,
             bakrep_db_path,
             custom_schema_ready: Arc::new(AtomicBool::new(false)),
+            max_active_jobs,
         };
 
         // Additive migration of the annotations DB (status / provenance), if it exists
@@ -232,7 +274,7 @@ impl AppState {
 
     /// Load all jobs from database
     fn load_jobs_from_db(conn: &Connection) -> HashMap<String, JobResponse> {
-        use crate::models::{JobStatus, SequenceInfo};
+        use crate::models::SequenceInfo;
         use chrono::Utc;
 
         let mut jobs_map = HashMap::new();
@@ -400,6 +442,17 @@ impl AppState {
     /// Returns a read lock on the jobs cache
     pub fn jobs(&self) -> parking_lot::RwLockReadGuard<'_, HashMap<String, JobResponse>> {
         self.jobs.read()
+    }
+
+    /// Jobs per owner that may be pending or processing at the same time;
+    /// `None` = no limit.
+    pub fn max_active_jobs(&self) -> Option<usize> {
+        self.max_active_jobs
+    }
+
+    /// Number of jobs of `owner_id` that are pending or processing.
+    pub fn active_job_count(&self, owner_id: &str) -> usize {
+        count_active_jobs(&self.jobs.read(), owner_id)
     }
 
     /// Returns a write lock on the jobs cache
@@ -614,5 +667,58 @@ impl AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn job(id: &str, owner: Option<&str>, status: JobStatus) -> JobResponse {
+        JobResponse {
+            job_id: id.to_string(),
+            status,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            filename: None,
+            sequence_count: 0,
+            processed_count: 0,
+            hash_matches: 0,
+            alignment_matches: 0,
+            sequences: None,
+            error_message: None,
+            owner_id: owner.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn only_pending_and_processing_jobs_of_the_owner_count() {
+        let jobs: HashMap<String, JobResponse> = [
+            job("1", Some("a"), JobStatus::Pending),
+            job("2", Some("a"), JobStatus::Processing),
+            job("3", Some("a"), JobStatus::Completed),
+            job("4", Some("a"), JobStatus::Failed),
+            job("5", Some("b"), JobStatus::Processing),
+            job("6", None, JobStatus::Pending),
+        ]
+        .into_iter()
+        .map(|j| (j.job_id.clone(), j))
+        .collect();
+        assert_eq!(count_active_jobs(&jobs, "a"), 2);
+        assert_eq!(count_active_jobs(&jobs, "b"), 1);
+        assert_eq!(count_active_jobs(&jobs, "c"), 0);
+    }
+
+    #[test]
+    fn job_limit_is_read_from_the_environment_value() {
+        assert_eq!(parse_job_limit(None), Some(DEFAULT_MAX_ACTIVE_JOBS));
+        assert_eq!(parse_job_limit(Some("")), Some(DEFAULT_MAX_ACTIVE_JOBS));
+        assert_eq!(parse_job_limit(Some("12")), Some(12));
+        assert_eq!(parse_job_limit(Some(" 3 ")), Some(3));
+        for off in ["0", "off", "NONE"] {
+            assert_eq!(parse_job_limit(Some(off)), None, "{off}");
+        }
+        assert_eq!(parse_job_limit(Some("many")), Some(DEFAULT_MAX_ACTIVE_JOBS));
     }
 }

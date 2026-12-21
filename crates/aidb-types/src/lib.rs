@@ -61,6 +61,7 @@ pub use custom_db::{
 pub use error::ErrorResponse;
 pub use health::{
     AidbDbInfo, BakrepDbHealth, BakrepDbInfo, BaktaDbHealth, DbInfoResponse, HealthCheckResponse,
+    ServiceLimits,
 };
 pub use job::{
     BulkDeleteRequest, BulkDeleteResponse, JobCreateResponse, JobResponse, JobStatus, JobSummary,

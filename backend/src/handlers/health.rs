@@ -2,8 +2,9 @@
 //! Health check and database info handlers
 //! ============================================================================
 
+use crate::handlers::jobs::MAX_UPLOAD_SIZE;
 use crate::models::{
-    BakrepDbHealth, BaktaDbHealth, DbInfoResponse, HealthCheckResponse, API_VERSION,
+    BakrepDbHealth, BaktaDbHealth, DbInfoResponse, HealthCheckResponse, ServiceLimits, API_VERSION,
 };
 use crate::services::annotation::{get_bakrep_db_release, get_bakta_db_release};
 use crate::state::AppState;
@@ -54,6 +55,10 @@ pub async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
         bakrep_db: Some(BakrepDbHealth {
             status: bakrep_status.to_string(),
             path: state.bakrep_db_path().map(|p| p.display().to_string()),
+        }),
+        limits: Some(ServiceLimits {
+            max_active_jobs: state.max_active_jobs(),
+            max_upload_bytes: MAX_UPLOAD_SIZE as u64,
         }),
     })
 }

@@ -4,7 +4,7 @@
 
 use axum::{
     extract::{Multipart, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -28,7 +28,10 @@ use crate::state::AppState;
 use serde::Deserialize;
 
 /// Maximum upload size (100 MB)
-const MAX_UPLOAD_SIZE: usize = 100 * 1024 * 1024;
+pub const MAX_UPLOAD_SIZE: usize = 100 * 1024 * 1024;
+
+/// `Retry-After` (seconds) sent with 429 when the owner has too many active jobs
+const ACTIVE_JOBS_RETRY_AFTER_SECS: &str = "15";
 
 /// Additional query param for GET /api/job/{job_id}, kept as its own small
 /// extractor (rather than adding a field to `GetJobQuery` in models/pagination.rs)
@@ -203,6 +206,7 @@ pub async fn get_job(
         (status = 201, description = "Job created (browsers without owner cookie/token receive a new `ai_db_user` cookie)", body = JobCreateResponse),
         (status = 400, description = "Invalid input or file too large", body = ErrorResponse),
         (status = 401, description = "Malformed API token (not a UUIDv4)", body = ErrorResponse),
+        (status = 429, description = "The owner already has the maximum number of pending/processing jobs (see `limits.max_active_jobs` in /api/health); retry later", body = ErrorResponse),
         (status = 500, description = "Upload could not be stored", body = ErrorResponse)
     )
 )]
@@ -228,6 +232,26 @@ pub async fn create_job(
                 .into_response();
         }
     };
+
+    // Protect the server against mass uploads: tokens are free to create, so
+    // the limit applies per owner, before the upload is read. Clients can
+    // read the limit from /api/health and wait for a free slot.
+    if let Some(limit) = state.max_active_jobs() {
+        let active = state.active_job_count(&owner_id);
+        if active >= limit {
+            tracing::info!("Upload rejected: owner has {active} active jobs (limit {limit})");
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, ACTIVE_JOBS_RETRY_AFTER_SECS)],
+                jar,
+                Json(ErrorResponse::new(format!(
+                    "You already have {active} jobs waiting or running (limit: {limit}). \
+                     Please wait until one of them has finished."
+                ))),
+            )
+                .into_response();
+        }
+    }
 
     let mut temp_file = None;
     let mut filename: Option<String> = None;

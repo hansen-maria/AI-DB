@@ -37,6 +37,8 @@ services:
       # BakRep DB (optional – lookups are skipped while the file is missing)
       - AI_DB_BAKREP_DB=/bakrep-db/bakrep.db
       - ADMIN_KPI_SECRET=${ADMIN_KPI_SECRET:-}
+      # Jobs per owner that may be pending/processing at once (0 = no limit)
+      - AI_DB_MAX_ACTIVE_JOBS=${AI_DB_MAX_ACTIVE_JOBS:-10}
     volumes:
       - /mnt/bakta-db/db:/bakta-db:ro
       - /mnt/bakta-db/bakrep:/bakrep-db:ro
