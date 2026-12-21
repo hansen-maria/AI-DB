@@ -576,6 +576,23 @@ impl AppState {
             .map_err(|e| format!("Failed to load bakta job state: {e}"))
     }
 
+    /// Save the complete state of a server-side Bakta run.
+    pub fn save_bakta_run(&self, run: &crate::models::StoredBaktaJob) -> Result<(), String> {
+        let conn = self
+            .open_jobs_db()
+            .ok_or_else(|| "Failed to open database".to_string())?;
+        storage::save_bakta_run(&conn, run).map_err(|e| format!("Failed to save bakta run: {e}"))
+    }
+
+    /// Server-side Bakta runs that have not finished yet.
+    pub fn active_server_bakta_runs(&self) -> Result<Vec<crate::models::StoredBaktaJob>, String> {
+        let conn = self
+            .open_jobs_db()
+            .ok_or_else(|| "Failed to open database".to_string())?;
+        storage::load_active_server_runs(&conn)
+            .map_err(|e| format!("Failed to load active bakta runs: {e}"))
+    }
+
     /// Delete persisted Bakta state for an AI-DB job. Idempotent.
     pub fn delete_bakta_job(&self, job_id: &str) -> Result<(), String> {
         let conn = self

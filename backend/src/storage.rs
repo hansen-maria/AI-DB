@@ -482,12 +482,33 @@ pub fn init_bakta_table(conn: &Connection) -> Result<(), rusqlite::Error> {
         tracing::info!("Bakta jobs table: migrated – added workflow_stage column");
     }
 
+    // Migration: server-side runs (POST /api/job/{id}/bakta/run). Existing rows
+    // were all driven by the browser, hence the default.
+    for (column, definition) in [
+        ("origin", "TEXT NOT NULL DEFAULT 'browser'"),
+        ("submitted_count", "INTEGER"),
+        ("error_message", "TEXT"),
+        ("contribute", "INTEGER"),
+        ("recheck", "INTEGER"),
+        ("ingest_json", "TEXT"),
+    ] {
+        let sql = format!("ALTER TABLE bakta_jobs ADD COLUMN {column} {definition}");
+        if let Err(e) = conn.execute(&sql, []) {
+            if !e.to_string().contains("duplicate column name") {
+                tracing::warn!("Unexpected error during bakta_jobs {column} migration: {e}");
+            }
+        } else {
+            tracing::info!("Bakta jobs table: migrated – added {column} column");
+        }
+    }
+
     tracing::info!("Bakta jobs table initialized");
     Ok(())
 }
 
-/// Upsert Bakta job state (INSERT … ON CONFLICT … DO UPDATE).
-/// Safe to call on every progress tick.
+/// Upsert Bakta job state saved by the web interface (INSERT … ON CONFLICT …
+/// DO UPDATE). Safe to call on every progress tick. Marks the row as a
+/// browser run and clears the fields only server runs use.
 pub fn upsert_bakta_job(
     conn: &Connection,
     job_id: &str,
@@ -500,8 +521,8 @@ pub fn upsert_bakta_job(
              (job_id, bakta_job_id, bakta_secret, sequence_type,
               status, progress_label, progress_percent,
               result_files_json, result_json, workflow_mode, workflow_stage,
-              created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+              origin, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'browser', ?12, ?12)
          ON CONFLICT(job_id) DO UPDATE SET
              bakta_job_id      = excluded.bakta_job_id,
              bakta_secret      = excluded.bakta_secret,
@@ -513,6 +534,12 @@ pub fn upsert_bakta_job(
              result_json       = excluded.result_json,
              workflow_mode     = excluded.workflow_mode,
              workflow_stage    = excluded.workflow_stage,
+             origin            = 'browser',
+             submitted_count   = NULL,
+             error_message     = NULL,
+             contribute        = NULL,
+             recheck           = NULL,
+             ingest_json       = NULL,
              updated_at        = excluded.updated_at",
         params![
             job_id,
@@ -533,43 +560,122 @@ pub fn upsert_bakta_job(
     Ok(())
 }
 
+/// Saves the complete state of a server-side run (all columns). The row's
+/// `created_at` is kept on updates; `updated_at` is set to now.
+pub fn save_bakta_run(conn: &Connection, run: &StoredBaktaJob) -> Result<(), rusqlite::Error> {
+    let now = Utc::now().to_rfc3339();
+    let ingest_json = run
+        .ingest
+        .as_ref()
+        .and_then(|ingest| serde_json::to_string(ingest).ok());
+
+    conn.execute(
+        "INSERT INTO bakta_jobs
+             (job_id, bakta_job_id, bakta_secret, sequence_type,
+              status, progress_label, progress_percent,
+              result_files_json, result_json, workflow_mode, workflow_stage,
+              origin, submitted_count, error_message, contribute, recheck, ingest_json,
+              created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 ?18, ?19)
+         ON CONFLICT(job_id) DO UPDATE SET
+             bakta_job_id      = excluded.bakta_job_id,
+             bakta_secret      = excluded.bakta_secret,
+             sequence_type     = excluded.sequence_type,
+             status            = excluded.status,
+             progress_label    = excluded.progress_label,
+             progress_percent  = excluded.progress_percent,
+             result_files_json = excluded.result_files_json,
+             result_json       = excluded.result_json,
+             workflow_mode     = excluded.workflow_mode,
+             workflow_stage    = excluded.workflow_stage,
+             origin            = excluded.origin,
+             submitted_count   = excluded.submitted_count,
+             error_message     = excluded.error_message,
+             contribute        = excluded.contribute,
+             recheck           = excluded.recheck,
+             ingest_json       = excluded.ingest_json,
+             created_at        = excluded.created_at,
+             updated_at        = excluded.updated_at",
+        params![
+            run.job_id,
+            run.bakta_job_id,
+            run.bakta_secret,
+            run.sequence_type,
+            run.status,
+            run.progress_label,
+            run.progress_percent,
+            run.result_files_json,
+            run.result_json,
+            run.workflow_mode,
+            run.workflow_stage,
+            run.origin,
+            run.submitted_count,
+            run.error_message,
+            run.contribute,
+            run.recheck,
+            ingest_json,
+            run.created_at,
+            now,
+        ],
+    )?;
+
+    Ok(())
+}
+
+/// Columns read into a `StoredBaktaJob` (see `bakta_row`).
+const BAKTA_COLUMNS: &str = "job_id, bakta_job_id, bakta_secret, sequence_type,
+     status, progress_label, progress_percent,
+     result_files_json, result_json, workflow_mode, workflow_stage,
+     origin, submitted_count, error_message, contribute, recheck, ingest_json,
+     created_at, updated_at";
+
+fn bakta_row(row: &rusqlite::Row<'_>) -> Result<StoredBaktaJob, rusqlite::Error> {
+    let ingest_json: Option<String> = row.get(16)?;
+    Ok(StoredBaktaJob {
+        job_id: row.get(0)?,
+        bakta_job_id: row.get(1)?,
+        bakta_secret: row.get(2)?,
+        sequence_type: row.get(3)?,
+        status: row.get(4)?,
+        progress_label: row.get(5)?,
+        progress_percent: row.get(6)?,
+        result_files_json: row.get(7)?,
+        result_json: row.get(8)?,
+        workflow_mode: row.get(9)?,
+        workflow_stage: row.get(10)?,
+        origin: row.get(11)?,
+        submitted_count: row.get(12)?,
+        error_message: row.get(13)?,
+        contribute: row.get(14)?,
+        recheck: row.get(15)?,
+        ingest: ingest_json.and_then(|json| serde_json::from_str(&json).ok()),
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
+    })
+}
+
 /// Load persisted Bakta state for an AI-DB job. Returns None when no row exists.
 pub fn load_bakta_job(
     conn: &Connection,
     job_id: &str,
 ) -> Result<Option<StoredBaktaJob>, rusqlite::Error> {
     conn.query_row(
-        "SELECT job_id, bakta_job_id, bakta_secret, sequence_type,
-                status, progress_label, progress_percent,
-                result_files_json, result_json, workflow_mode, workflow_stage,
-                created_at, updated_at
-         FROM bakta_jobs WHERE job_id = ?1",
+        &format!("SELECT {BAKTA_COLUMNS} FROM bakta_jobs WHERE job_id = ?1"),
         [job_id],
-        |row| {
-            Ok(StoredBaktaJob {
-                job_id: row.get(0)?,
-                bakta_job_id: row.get(1)?,
-                bakta_secret: row.get(2)?,
-                sequence_type: row.get(3)?,
-                status: row.get(4)?,
-                progress_label: row.get(5)?,
-                progress_percent: row.get(6)?,
-                result_files_json: row.get(7)?,
-                result_json: row.get(8)?,
-                workflow_mode: row.get(9)?,
-                workflow_stage: row.get(10)?,
-                origin: crate::models::BAKTA_ORIGIN_BROWSER.to_string(),
-                submitted_count: None,
-                error_message: None,
-                contribute: None,
-                recheck: None,
-                ingest: None,
-                created_at: row.get(11)?,
-                updated_at: row.get(12)?,
-            })
-        },
+        bakta_row,
     )
     .optional()
+}
+
+/// Server-side runs that have not finished yet (to resume after a restart).
+pub fn load_active_server_runs(conn: &Connection) -> Result<Vec<StoredBaktaJob>, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {BAKTA_COLUMNS} FROM bakta_jobs
+         WHERE origin = 'server' AND status IN ('INIT', 'RUNNING')"
+    ))?;
+    let rows = stmt.query_map([], bakta_row)?;
+    rows.collect()
 }
 
 /// Delete Bakta state for an AI-DB job. Idempotent.
@@ -1387,6 +1493,96 @@ mod kpi_tests {
 
     /// KPI DBs created before the BakRep source get the new column added,
     /// existing rows are kept, and a second init is a no-op.
+    fn bakta_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE jobs (job_id TEXT PRIMARY KEY);
+             INSERT INTO jobs VALUES ('j1'), ('j2');",
+        )
+        .unwrap();
+        init_bakta_table(&conn).unwrap();
+        conn
+    }
+
+    fn server_run(job_id: &str, status: &str) -> StoredBaktaJob {
+        StoredBaktaJob {
+            job_id: job_id.to_string(),
+            bakta_job_id: "b1".to_string(),
+            bakta_secret: "secret".to_string(),
+            sequence_type: "protein".to_string(),
+            status: status.to_string(),
+            progress_label: "Queued".to_string(),
+            progress_percent: 0,
+            result_files_json: None,
+            result_json: None,
+            workflow_mode: "bakta".to_string(),
+            workflow_stage: None,
+            origin: "server".to_string(),
+            submitted_count: Some(12),
+            error_message: None,
+            contribute: Some(true),
+            recheck: Some(false),
+            ingest: None,
+            created_at: "2026-12-21T10:00:00+00:00".to_string(),
+            updated_at: "2026-12-21T10:00:00+00:00".to_string(),
+        }
+    }
+
+    #[test]
+    fn server_runs_round_trip_and_are_found_for_resuming() {
+        let conn = bakta_db();
+        let mut run = server_run("j1", "RUNNING");
+        save_bakta_run(&conn, &run).unwrap();
+        save_bakta_run(&conn, &server_run("j2", "SUCCESSFUL")).unwrap();
+
+        let loaded = load_bakta_job(&conn, "j1").unwrap().unwrap();
+        assert_eq!(loaded.origin, "server");
+        assert_eq!(loaded.submitted_count, Some(12));
+        assert_eq!(loaded.contribute, Some(true));
+        assert_eq!(loaded.created_at, run.created_at);
+
+        let active = load_active_server_runs(&conn).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].job_id, "j1");
+
+        run.status = "SUCCESSFUL".to_string();
+        run.ingest = Some(crate::models::IngestCustomAnnotationsResponse {
+            ingested: 3,
+            updated: 1,
+            unchanged: 0,
+            rejected: 0,
+            total: 4,
+        });
+        save_bakta_run(&conn, &run).unwrap();
+        let loaded = load_bakta_job(&conn, "j1").unwrap().unwrap();
+        assert_eq!(loaded.ingest.map(|i| i.ingested), Some(3));
+        assert!(load_active_server_runs(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn browser_saves_turn_a_row_into_a_browser_run() {
+        let conn = bakta_db();
+        save_bakta_run(&conn, &server_run("j1", "ERROR")).unwrap();
+        let request = SaveBaktaJobRequest {
+            bakta_job_id: "b2".to_string(),
+            bakta_secret: "s2".to_string(),
+            sequence_type: "nucleotide".to_string(),
+            status: "RUNNING".to_string(),
+            progress_label: "Annotating".to_string(),
+            progress_percent: 30,
+            result_files_json: None,
+            result_json: None,
+            workflow_mode: "bakta".to_string(),
+            workflow_stage: None,
+        };
+        upsert_bakta_job(&conn, "j1", &request).unwrap();
+        let loaded = load_bakta_job(&conn, "j1").unwrap().unwrap();
+        assert_eq!(loaded.origin, "browser");
+        assert_eq!(loaded.submitted_count, None);
+        assert_eq!(loaded.contribute, None);
+        assert_eq!(loaded.bakta_job_id, "b2");
+    }
+
     #[test]
     fn kpi_migration_adds_bakrep_column() {
         let conn = Connection::open_in_memory().unwrap();
