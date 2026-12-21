@@ -17,9 +17,9 @@ use axum::{
     Json,
 };
 use axum_extra::extract::CookieJar;
-use std::collections::{HashMap, HashSet};
 
 use crate::auth::authorize_owner;
+use crate::services::ingest::verify_and_ingest;
 
 use crate::models::{
     BaktaJobStateResponse, ErrorResponse, IngestCustomAnnotationsRequest,
@@ -178,68 +178,12 @@ pub async fn ingest_bakta_results(
     Json(request): Json<IngestCustomAnnotationsRequest>,
 ) -> Result<Json<IngestCustomAnnotationsResponse>, (StatusCode, Json<ErrorResponse>)> {
     authorize_owner(&state, &job_id, &jar, &headers)?;
-    let total = request.entries.len();
-
-    // 1. Which hashes may this job contribute? Its unmatched sequences and its
-    //    AI-DB annotations DB matches (re-check). Bakta DB matches never.
-    let allowed: HashMap<String, usize> = {
-        let jobs = state.jobs();
-        jobs.get(&job_id)
-            .and_then(|job| job.sequences.as_ref())
-            .map(|seqs| {
-                seqs.iter()
-                    .filter(|s| matches!(s.annotation_source.as_deref(), None | Some("aidb_db")))
-                    .filter_map(|s| s.md5_hash.as_ref().map(|h| (h.to_lowercase(), s.length)))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-
-    // 2. Verify and validate every entry.
-    let mut verified = Vec::with_capacity(total.min(allowed.len()));
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut rejected = 0usize;
-    for raw in &request.entries {
-        let entry = match raw.normalized() {
-            Ok(e) => e,
-            Err(reason) => {
-                tracing::debug!("Ingest job {job_id}: rejected entry ({reason})");
-                rejected += 1;
-                continue;
-            }
-        };
-        match allowed.get(&entry.md5_hash) {
-            Some(len) if *len == entry.length && seen.insert(entry.md5_hash.clone()) => {
-                verified.push(entry)
-            }
-            _ => {
-                tracing::debug!("Ingest job {job_id}: rejected entry (not part of this job)");
-                rejected += 1;
-            }
-        }
-    }
-
-    tracing::info!(
-        "Ingest job {job_id}: {} verified, {rejected} rejected of {total} entries",
-        verified.len()
-    );
-
-    // 3. Insert new / fill gaps in existing entries, count sightings
-    let stats = state
-        .ingest_custom_annotations(&verified, &job_id)
-        .map_err(|e| {
-            tracing::error!("Ingest failed for job {job_id}: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse::new(e)),
-            )
-        })?;
-
-    Ok(Json(IngestCustomAnnotationsResponse {
-        ingested: stats.inserted,
-        updated: stats.updated,
-        unchanged: stats.unchanged,
-        rejected,
-        total,
-    }))
+    let response = verify_and_ingest(&state, &job_id, &request.entries).map_err(|e| {
+        tracing::error!("Ingest failed for job {job_id}: {e}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse::new(e)),
+        )
+    })?;
+    Ok(Json(response))
 }
