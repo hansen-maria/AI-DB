@@ -2,6 +2,7 @@
 
 pub mod annotate;
 pub mod auth;
+pub mod bakta;
 pub mod db;
 pub mod download;
 pub mod identify;

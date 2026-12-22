@@ -202,7 +202,7 @@ pub async fn run(client: &Client, args: AnnotateArgs<'_>) -> Result<()> {
 }
 
 /// Fails early if the server cannot run the requested forwarding.
-async fn check_server(client: &Client, baktfold: bool) -> Result<()> {
+pub async fn check_server(client: &Client, baktfold: bool) -> Result<()> {
     let health = client.health().await?;
     let Some(forwarding) = health.forwarding.filter(|f| f.bakta) else {
         return Err(CliError::Usage(format!(

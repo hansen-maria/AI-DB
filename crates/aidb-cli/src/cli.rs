@@ -389,6 +389,73 @@ pub enum JobCommand {
         #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
         max_wait: Option<Duration>,
     },
+
+    /// Forward a job's unmatched proteins to Bakta, step by step
+    ///
+    /// The AI-DB server runs Bakta; `aidb annotate` does all steps at once.
+    #[command(subcommand)]
+    Bakta(BaktaCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BaktaCommand {
+    /// Start forwarding a completed job's unmatched proteins to Bakta
+    ///
+    /// Returns right away; the server runs Bakta and – unless
+    /// --no-contribute is given – adds the annotations to the AI-DB
+    /// annotations DB (only MD5 hashes and annotations).
+    Run {
+        /// Job ID or web link
+        #[arg(value_name = "JOB", value_parser = parse_job_id)]
+        job_id: String,
+
+        /// Run Bakta + Baktfold (only once the server offers it for proteins)
+        #[arg(long)]
+        baktfold: bool,
+
+        /// Also send proteins found only in the AI-DB annotations DB
+        #[arg(long)]
+        recheck: bool,
+
+        /// Do not add the Bakta annotations to the AI-DB annotations DB
+        #[arg(long)]
+        no_contribute: bool,
+    },
+
+    /// State of the job's Bakta run
+    ///
+    /// With --wait: until Bakta has finished; exits with 5 if it failed and
+    /// 6 when --max-wait is exceeded.
+    Status {
+        /// Job ID or web link
+        #[arg(value_name = "JOB", value_parser = parse_job_id)]
+        job_id: String,
+
+        /// Wait until Bakta has finished, showing progress
+        #[arg(long)]
+        wait: bool,
+
+        /// With --wait: give up after this long, e.g. 30m or 2h
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration, requires = "wait")]
+        max_wait: Option<Duration>,
+    },
+
+    /// Save the result files of a finished Bakta run
+    ///
+    /// Named after the job: <name>_bakta.tsv, .json, .faa, _hypotheticals.tsv.
+    Download {
+        /// Job ID or web link
+        #[arg(value_name = "JOB", value_parser = parse_job_id)]
+        job_id: String,
+
+        /// Directory for the result files
+        #[arg(long, short = 'd', default_value = ".", value_name = "DIR")]
+        dir: PathBuf,
+
+        /// Overwrite existing result files
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -704,6 +771,45 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert!(Cli::try_parse_from(["aidb", "annotate"]).is_err());
+    }
+
+    #[test]
+    fn job_bakta_commands_parse() {
+        let id = "3f2b8c1e-5d4a-4e7b-9a6c-1d2e3f4a5b6c";
+        let cli = Cli::try_parse_from(["aidb", "job", "bakta", "run", id, "--recheck"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Job(JobCommand::Bakta(BaktaCommand::Run { recheck: true, .. }))
+        ));
+        let cli = Cli::try_parse_from([
+            "aidb",
+            "job",
+            "bakta",
+            "status",
+            id,
+            "--wait",
+            "--max-wait",
+            "1h",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Job(JobCommand::Bakta(BaktaCommand::Status { wait, max_wait, .. })) => {
+                assert!(wait);
+                assert_eq!(max_wait, Some(Duration::from_secs(3600)));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // --max-wait only makes sense with --wait
+        assert!(
+            Cli::try_parse_from(["aidb", "job", "bakta", "status", id, "--max-wait", "1h"])
+                .is_err()
+        );
+        let cli =
+            Cli::try_parse_from(["aidb", "job", "bakta", "download", id, "-d", "out"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Job(JobCommand::Bakta(BaktaCommand::Download { .. }))
+        ));
     }
 
     #[test]

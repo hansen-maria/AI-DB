@@ -2,8 +2,9 @@
 //! aidb – command-line client for AI-DB
 //!
 //! Commands: `status`, `db info`, `auth init|import|show`, `submit`,
-//! `job show|wait`, `jobs`, `download`, `identify`, `annotate` (CLI concept
-//! v0.2). Input is restricted to protein FASTA, matching the published scope.
+//! `job show|wait|bakta`, `jobs`, `download`, `identify`, `annotate` (CLI
+//! concept v0.2). Input is restricted to protein FASTA, matching the
+//! published scope.
 //! ============================================================================
 
 mod cli;
@@ -24,7 +25,7 @@ use std::time::Duration;
 use aidb_client::Client;
 use clap::{CommandFactory, Parser};
 
-use crate::cli::{AuthCommand, Cli, Command, DbCommand, JobCommand};
+use crate::cli::{AuthCommand, BaktaCommand, Cli, Command, DbCommand, JobCommand};
 use crate::commands::annotate::AnnotateArgs;
 use crate::commands::auth::AuthContext;
 use crate::commands::download::DownloadArgs;
@@ -119,6 +120,52 @@ async fn run(cli: Cli) -> Result<()> {
                 quiet,
             };
             commands::job::wait(&client, args).await?
+        }
+        Command::Job(JobCommand::Bakta(bakta)) => {
+            let token = saved_token(&server)?.ok_or_else(|| CliError::NoToken(server.clone()))?;
+            let client = client(Some(token))?;
+            match bakta {
+                BaktaCommand::Run {
+                    job_id,
+                    baktfold,
+                    recheck,
+                    no_contribute,
+                } => {
+                    let args = commands::bakta::RunArgs {
+                        job_id: &job_id,
+                        baktfold,
+                        recheck,
+                        contribute: !no_contribute,
+                        output,
+                        quiet,
+                    };
+                    commands::bakta::run(&client, args).await?
+                }
+                BaktaCommand::Status {
+                    job_id,
+                    wait,
+                    max_wait,
+                } => {
+                    let args = commands::bakta::StatusArgs {
+                        job_id: &job_id,
+                        wait,
+                        max_wait,
+                        output,
+                        quiet,
+                    };
+                    commands::bakta::status(&client, args).await?
+                }
+                BaktaCommand::Download { job_id, dir, force } => {
+                    let args = commands::bakta::DownloadArgs {
+                        job_id: &job_id,
+                        dir: &dir,
+                        force,
+                        output,
+                        quiet,
+                    };
+                    commands::bakta::download(&client, args).await?
+                }
+            }
         }
         Command::Jobs {
             status,

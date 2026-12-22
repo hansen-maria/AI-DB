@@ -44,6 +44,13 @@ pub enum CliError {
     #[error("job {job_id} is still {status}; wait for it with `aidb job wait`, or add --wait")]
     NotReady { job_id: String, status: String },
 
+    /// The job's Bakta run has not finished yet.
+    #[error(
+        "the Bakta run of job {job_id} is still running ({progress}); wait for it with \
+         `aidb job bakta status {job_id} --wait`"
+    )]
+    BaktaNotReady { job_id: String, progress: String },
+
     /// The job failed on the server, so it has no results.
     #[error("job {job_id} failed: {reason}")]
     JobFailed { job_id: String, reason: String },
@@ -77,7 +84,7 @@ impl CliError {
             CliError::Client(error) => exit::code(error),
             CliError::Usage(_) => exit::USAGE,
             CliError::NoToken(_) | CliError::NotOwner(_) => exit::UNAUTHORIZED,
-            CliError::NotReady { .. } => exit::GENERAL,
+            CliError::NotReady { .. } | CliError::BaktaNotReady { .. } => exit::GENERAL,
             CliError::JobFailed { .. } => exit::JOB_FAILED,
             CliError::Io { .. } | CliError::Config(_) => exit::GENERAL,
             CliError::Input(_) => exit::INPUT_REJECTED,
