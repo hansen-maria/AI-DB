@@ -16,8 +16,9 @@
 //! [`types`], so client and server cannot drift apart silently.
 //!
 //! Covers health and DB info, job submission (streamed multipart upload with
-//! progress), job listing, status, waiting with backoff and streamed result
-//! download.
+//! progress), job listing, status, waiting with backoff, streamed result
+//! download and server-side forwarding to Bakta (start, follow, download the
+//! result files).
 //! ============================================================================
 
 pub use aidb_types as types;

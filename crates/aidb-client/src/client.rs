@@ -4,8 +4,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use aidb_types::{
-    DbInfoResponse, ErrorResponse, GetJobQuery, HealthCheckResponse, JobCreateResponse, JobStatus,
-    JobViewResponse, ListJobsQuery, PaginatedJobsResponse, SequenceFilterQuery,
+    BaktaJobStateResponse, BaktaRunRequest, DbInfoResponse, ErrorResponse, GetJobQuery,
+    HealthCheckResponse, JobCreateResponse, JobStatus, JobViewResponse, ListJobsQuery,
+    PaginatedJobsResponse, SequenceFilterQuery, StoredBaktaJob,
 };
 use futures_util::TryStreamExt;
 use reqwest::multipart::{Form, Part};
@@ -434,6 +435,131 @@ impl Client {
             tokio::time::sleep(interval).await;
             interval = interval.mul_f64(1.5).min(options.max_interval);
         }
+    }
+
+    // ── Forwarding to Bakta ──────────────────────────────────────────────────
+
+    /// `POST /api/job/{job_id}/bakta/run` – lets the server forward the job's
+    /// unmatched protein sequences to Bakta. Returns the initial state of the
+    /// run (follow it with [`Client::wait_for_bakta_run`]). Owner only; never
+    /// retried automatically.
+    pub async fn start_bakta_run(
+        &self,
+        job_id: &str,
+        request: &BaktaRunRequest,
+    ) -> Result<StoredBaktaJob> {
+        let url = self.segments_url(&["api", "job", job_id, "bakta", "run"]);
+        let request = self
+            .request(self.http.post(url.clone()), Auth::Owner)
+            .json(request);
+        let response: BaktaJobStateResponse = self.send_json(&url, request).await?;
+        Ok(response.state)
+    }
+
+    /// `GET /api/job/{job_id}/bakta` – state of the job's Bakta run, `None`
+    /// if none was started.
+    pub async fn bakta_run(&self, job_id: &str) -> Result<Option<StoredBaktaJob>> {
+        let url = self.segments_url(&["api", "job", job_id, "bakta"]);
+        let request = self.request(self.http.get(url.clone()), Auth::Owner);
+        match self.send_json::<BaktaJobStateResponse>(&url, request).await {
+            Ok(response) => Ok(Some(response.state)),
+            Err(error) if error.status() == Some(404) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Polls the job's Bakta run until it is SUCCESSFUL or ERROR and returns
+    /// its final state (an ERROR run is not an error here – check `status`).
+    /// `on_update` sees every polled state. Same retry and timeout rules as
+    /// [`Client::wait_for_job`].
+    pub async fn wait_for_bakta_run<F>(
+        &self,
+        job_id: &str,
+        options: &WaitOptions,
+        mut on_update: F,
+    ) -> Result<StoredBaktaJob>
+    where
+        F: FnMut(&StoredBaktaJob),
+    {
+        let started = tokio::time::Instant::now();
+        let mut interval = options.initial_interval;
+        let mut failures = 0;
+
+        loop {
+            match self.bakta_run(job_id).await {
+                Ok(Some(run)) => {
+                    failures = 0;
+                    on_update(&run);
+                    if !run.is_active() {
+                        return Ok(run);
+                    }
+                }
+                // Not visible yet: count like a temporary failure
+                Ok(None) if failures < options.max_retries => failures += 1,
+                Ok(None) => {
+                    return Err(Error::Api {
+                        status: 404,
+                        detail: format!("no Bakta run found for job {job_id}"),
+                    })
+                }
+                Err(error) if error.is_temporary() && failures < options.max_retries => {
+                    failures += 1;
+                }
+                Err(error) => return Err(error),
+            }
+
+            if let Some(max_wait) = options.max_wait {
+                let waited = started.elapsed();
+                if waited >= max_wait {
+                    return Err(Error::WaitTimeout {
+                        job_id: job_id.to_string(),
+                        waited,
+                    });
+                }
+                interval = interval.min(max_wait - waited);
+            }
+            tokio::time::sleep(interval).await;
+            interval = interval.mul_f64(1.5).min(options.max_interval);
+        }
+    }
+
+    /// Streams a file from a URL outside the AI-DB server (e.g. a presigned
+    /// Bakta result link) into `writer`. The access token is never sent there.
+    pub async fn download_url<W>(&self, url: &str, writer: &mut W) -> Result<u64>
+    where
+        W: AsyncWrite + Unpin + ?Sized,
+    {
+        let parsed = Url::parse(url).map_err(|e| Error::InvalidUrl {
+            url: url.to_string(),
+            reason: e.to_string(),
+        })?;
+        if parsed.scheme() != "https" && parsed.scheme() != "http" {
+            return Err(Error::InvalidUrl {
+                url: url.to_string(),
+                reason: "only http:// and https:// are supported".to_string(),
+            });
+        }
+        // Plain request: no Authorization header for third-party hosts
+        let response = self
+            .http
+            .get(parsed)
+            .timeout(UPLOAD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| Error::from_reqwest(url, e))?;
+        let mut response = check_status(response).await?;
+
+        let mut written = 0u64;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| Error::from_reqwest(url, e))?
+        {
+            writer.write_all(&chunk).await.map_err(Error::Write)?;
+            written += chunk.len() as u64;
+        }
+        writer.flush().await.map_err(Error::Write)?;
+        Ok(written)
     }
 
     // ── Internals ────────────────────────────────────────────────────────────
