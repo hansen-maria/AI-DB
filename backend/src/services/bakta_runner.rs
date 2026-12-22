@@ -60,8 +60,8 @@ const MAX_STATUS_FAILURES: u32 = 5;
 /// Longest Bakta log excerpt kept in an error message
 const MAX_LOG_CHARS: usize = 1500;
 
-/// Retries of a start that Bakta answers with "Job not found" (the job was
-/// just created and is not visible yet); with doubling pauses ~30 s in total.
+/// Retries of a start Bakta could not carry out yet (see `start_is_retryable`);
+/// with doubling pauses ~30 s in total.
 const START_RETRIES: u32 = 4;
 
 /// Settings of the server-side runs, from the environment.
@@ -567,9 +567,28 @@ async fn drive_inner<A: BaktaApi, S: RunStore>(
     update(store, run, &label, 100)
 }
 
-/// Starts the Bakta job. Right after init and upload, Bakta sometimes does
-/// not know the job yet and answers "Job not found"; that is retried with
-/// growing pauses, every other error ends the run.
+/// `true` for start errors after which the job was not started, so starting
+/// again is safe:
+///
+/// * "Job not found": right after init and upload, Bakta sometimes does not
+///   know the job yet;
+/// * 502/503/504: Bakta (or its workflow service behind it) is briefly
+///   unavailable – Bakta passes this on inside a 400.
+fn start_is_retryable(error: &str) -> bool {
+    let error = error.to_lowercase();
+    [
+        "not found",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+    ]
+    .iter()
+    .any(|pattern| error.contains(pattern))
+}
+
+/// Starts the Bakta job, retrying with growing pauses while Bakta cannot
+/// carry out the start yet (`start_is_retryable`); every other error ends
+/// the run.
 async fn start_with_retries<A: BaktaApi>(
     api: &A,
     job: &JobRef,
@@ -581,10 +600,10 @@ async fn start_with_retries<A: BaktaApi>(
     loop {
         match api.start_job(job, WORKFLOW_BAKTA_PROTEINS).await {
             Ok(()) => return Ok(()),
-            Err(e) if attempt < START_RETRIES && e.to_lowercase().contains("not found") => {
+            Err(e) if attempt < START_RETRIES && start_is_retryable(&e) => {
                 attempt += 1;
                 tracing::warn!(
-                    "Bakta job {} of AI-DB job {aidb_job_id} not startable yet \
+                    "Bakta job {} of AI-DB job {aidb_job_id} could not be started \
                      (attempt {attempt}): {e}; retrying in {} s",
                     job.job_id,
                     delay.as_secs_f32()
@@ -783,6 +802,25 @@ mod tests {
         let store = FakeStore::default();
         let run = drive(&api, &store, new_run(false), &fast()).await.unwrap();
         assert_eq!(run.status, BAKTA_STATUS_SUCCESSFUL);
+    }
+
+    #[test]
+    fn only_errors_without_a_start_are_retried() {
+        assert!(start_is_retryable(
+            r#"Bakta API start failed (400 Bad Request): "Job not found""#
+        ));
+        assert!(start_is_retryable(
+            r#"Bakta API start failed (400 Bad Request): "HTTP status server error (503 Service Unavailable) for url (https://workflows.bakta.computational.bio/api/v1/workflows/bakta/submit)""#
+        ));
+        assert!(start_is_retryable(
+            "Bakta API start failed (504 Gateway Timeout): "
+        ));
+        assert!(!start_is_retryable(
+            "Bakta API start failed (400 Bad Request): invalid config"
+        ));
+        assert!(!start_is_retryable(
+            "Bakta API start failed: error sending request"
+        ));
     }
 
     #[tokio::test]
