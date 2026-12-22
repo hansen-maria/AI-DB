@@ -19,7 +19,7 @@ clap_complete = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-std", "io-util"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "signal"] }
 uuid = { workspace = true }
 toml = { workspace = true }
 directories = { workspace = true }

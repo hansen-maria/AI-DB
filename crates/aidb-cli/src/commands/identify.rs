@@ -4,6 +4,8 @@
 //! Everything that can be checked locally is checked before the first upload:
 //! the input files and whether the result files can be written. One job per
 //! file; results are named after the input files.
+//!
+//! `process` is shared with `aidb annotate`, which continues with the jobs.
 
 use std::collections::HashMap;
 use std::io::{self, IsTerminal};
@@ -34,7 +36,7 @@ pub struct IdentifyArgs<'a> {
 }
 
 /// What happened to one input file.
-enum Outcome {
+pub enum Outcome {
     Saved(Vec<SavedFile>),
     /// The job failed on the server
     JobFailed(String),
@@ -56,18 +58,37 @@ struct Report<'a> {
     error: Option<String>,
 }
 
-struct Item {
-    path: PathBuf,
+/// One input file and what happened to it.
+pub struct Item {
+    pub path: PathBuf,
     /// Result file base name, unique within this run
-    base: String,
-    job_id: Option<String>,
-    outcome: Option<Outcome>,
+    pub base: String,
+    pub job_id: Option<String>,
+    pub outcome: Option<Outcome>,
 }
 
 pub async fn run(client: &Client, args: IdentifyArgs<'_>) -> Result<()> {
+    let items = process(client, &args, &|_| Vec::new()).await?;
+    report(&items, args.output, args.quiet);
+    exit_status(items)
+}
+
+/// Checks the inputs, submits one job per file, waits for the jobs and saves
+/// their results. Errors of single files end up in the items; an `Err` means
+/// nothing was started (invalid input, existing result files).
+///
+/// `extra_targets` names further result files for an input base name (e.g.
+/// the Bakta results of `aidb annotate`); they are checked together with the
+/// own ones before the first upload.
+pub async fn process(
+    client: &Client,
+    args: &IdentifyArgs<'_>,
+    extra_targets: &(dyn Fn(&str) -> Vec<String> + Sync),
+) -> Result<Vec<Item>> {
     if args.out.stdout {
         return Err(CliError::Usage(
-            "identify saves files; use `aidb download --stdout` for a single result".to_string(),
+            "results are saved as files; use `aidb download --stdout` for a single result"
+                .to_string(),
         ));
     }
     let formats = args.out.formats();
@@ -86,6 +107,12 @@ pub async fn run(client: &Client, args: IdentifyArgs<'_>) -> Result<()> {
             formats
                 .iter()
                 .map(|&format| result_path(&args.out.dir, &item.base, format, &filter))
+                .chain(
+                    extra_targets(&item.base)
+                        .into_iter()
+                        .map(|name| args.out.dir.join(name)),
+                )
+                .collect::<Vec<_>>()
         })
         .collect();
     check_targets(&targets, args.out.force)?;
@@ -161,8 +188,7 @@ pub async fn run(client: &Client, args: IdentifyArgs<'_>) -> Result<()> {
         }
     }
 
-    report(&items, args.output, args.quiet);
-    exit_status(items)
+    Ok(items)
 }
 
 /// Pairs each input with a result base name, made unique with `_2`, `_3`, …

@@ -134,6 +134,23 @@ async fn save_file(
     filter: &SequenceFilterQuery,
     path: &Path,
 ) -> Result<u64> {
+    let (part, mut file) = create_part(path).await?;
+    let result = client.download(job_id, format, filter, &mut file).await;
+    drop(file);
+    finish_part(&part, path, result).await
+}
+
+/// Like `save_file`, for a file outside the AI-DB server (e.g. a presigned
+/// Bakta result link).
+pub async fn save_url(client: &Client, url: &str, path: &Path) -> Result<u64> {
+    let (part, mut file) = create_part(path).await?;
+    let result = client.download_url(url, &mut file).await;
+    drop(file);
+    finish_part(&part, path, result).await
+}
+
+/// Creates the directory of `path` and the hidden `.part` file next to it.
+async fn create_part(path: &Path) -> Result<(PathBuf, tokio::fs::File)> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)
             .map_err(|e| CliError::io(format!("cannot create {}", dir.display()), e))?;
@@ -143,22 +160,24 @@ async fn save_file(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "result".to_string());
     let part = path.with_file_name(format!(".{file_name}.part"));
-
-    let mut file = tokio::fs::File::create(&part)
+    let file = tokio::fs::File::create(&part)
         .await
         .map_err(|e| CliError::io(format!("cannot write {}", part.display()), e))?;
-    let result = client.download(job_id, format, filter, &mut file).await;
-    drop(file);
+    Ok((part, file))
+}
 
+/// Renames the `.part` file to `path` after a successful download, removes
+/// it otherwise.
+async fn finish_part(part: &Path, path: &Path, result: aidb_client::Result<u64>) -> Result<u64> {
     match result {
         Ok(bytes) => {
-            tokio::fs::rename(&part, path)
+            tokio::fs::rename(part, path)
                 .await
                 .map_err(|e| CliError::io(format!("cannot write {}", path.display()), e))?;
             Ok(bytes)
         }
         Err(error) => {
-            let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(part).await;
             Err(error.into())
         }
     }

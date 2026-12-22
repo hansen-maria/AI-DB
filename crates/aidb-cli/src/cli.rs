@@ -147,6 +147,46 @@ pub enum Command {
         max_wait: Option<Duration>,
     },
 
+    /// Identify proteins, then annotate the unmatched ones with Bakta
+    ///
+    /// Runs `aidb identify`, then lets the AI-DB server forward the proteins
+    /// without a match to Bakta, waits for Bakta and saves its results next
+    /// to the AI-DB results (<name>_bakta.tsv, .json, .faa,
+    /// _hypotheticals.tsv). The annotations are added to the AI-DB
+    /// annotations DB, so later lookups find them – only MD5 hashes and
+    /// annotations, never the sequences; opt out with --no-contribute.
+    /// Interrupting only stops waiting: Bakta keeps running on the server
+    /// (see `aidb job bakta`). Exit codes as for identify.
+    Annotate {
+        /// Protein FASTA files (plain or gzipped)
+        #[arg(required = true, value_name = "FASTA")]
+        files: Vec<PathBuf>,
+
+        #[command(flatten)]
+        out: OutputArgs,
+
+        #[command(flatten)]
+        filter: FilterArgs,
+
+        /// Give up waiting after this long in total, e.g. 2h (default: no limit)
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        max_wait: Option<Duration>,
+
+        /// Run Bakta + Baktfold (structure-based, finds more, takes much
+        /// longer; only once the server offers it for proteins)
+        #[arg(long)]
+        baktfold: bool,
+
+        /// Also send proteins found only in the AI-DB annotations DB (Bakta
+        /// fills their empty fields, nothing is overwritten)
+        #[arg(long)]
+        recheck: bool,
+
+        /// Do not add the Bakta annotations to the AI-DB annotations DB
+        #[arg(long)]
+        no_contribute: bool,
+    },
+
     /// Print a shell completion script
     ///
     /// bash:        aidb completions bash > ~/.local/share/bash-completion/completions/aidb
@@ -625,6 +665,45 @@ mod tests {
             assert!(script.contains("identify"), "{shell}");
         }
         assert!(Cli::try_parse_from(["aidb", "completions", "tcsh"]).is_err());
+    }
+
+    #[test]
+    fn annotate_takes_identify_options_and_forwarding_flags() {
+        let cli = Cli::try_parse_from([
+            "aidb",
+            "annotate",
+            "a.faa",
+            "b.faa",
+            "-d",
+            "out",
+            "-f",
+            "tsv,json",
+            "--recheck",
+            "--no-contribute",
+            "--max-wait",
+            "2h",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Annotate {
+                files,
+                out,
+                max_wait,
+                baktfold,
+                recheck,
+                no_contribute,
+                ..
+            } => {
+                assert_eq!(files.len(), 2);
+                assert_eq!(out.dir, PathBuf::from("out"));
+                assert_eq!(max_wait, Some(Duration::from_secs(7200)));
+                assert!(!baktfold);
+                assert!(recheck);
+                assert!(no_contribute);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["aidb", "annotate"]).is_err());
     }
 
     #[test]

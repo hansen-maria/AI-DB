@@ -58,6 +58,10 @@ pub enum CliError {
     /// Some files of a batch could not be submitted (the others were).
     #[error("{failed} of {total} files could not be submitted")]
     SubmissionsFailed { failed: usize, total: usize },
+
+    /// Ctrl+C while waiting; the message says how to continue.
+    #[error("{0}")]
+    Interrupted(String),
 }
 
 impl CliError {
@@ -79,6 +83,7 @@ impl CliError {
             CliError::Input(_) => exit::INPUT_REJECTED,
             CliError::JobsFailed { failed, total } if failed == total => exit::JOB_FAILED,
             CliError::JobsFailed { .. } | CliError::SubmissionsFailed { .. } => exit::PARTIAL,
+            CliError::Interrupted(_) => exit::INTERRUPTED,
         }
     }
 }

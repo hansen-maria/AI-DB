@@ -12,6 +12,7 @@
 //! | 7    | server not reachable or temporarily failing     |
 //! | 8    | input rejected (too large, not protein FASTA)   |
 //! | 9    | partially successful batch                      |
+//! | 130  | interrupted (Ctrl+C) while waiting              |
 
 use aidb_client::Error;
 
@@ -24,6 +25,8 @@ pub const WAIT_TIMEOUT: u8 = 6;
 pub const UNAVAILABLE: u8 = 7;
 pub const INPUT_REJECTED: u8 = 8;
 pub const PARTIAL: u8 = 9;
+/// Shell convention for SIGINT (128 + 2)
+pub const INTERRUPTED: u8 = 130;
 
 /// Exit code for a client error.
 pub fn code(error: &Error) -> u8 {

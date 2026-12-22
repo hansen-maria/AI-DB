@@ -1,5 +1,6 @@
 //! One module per command group.
 
+pub mod annotate;
 pub mod auth;
 pub mod db;
 pub mod download;
