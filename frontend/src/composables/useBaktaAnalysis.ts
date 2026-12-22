@@ -4,7 +4,8 @@ import {
   runBaktaAnnotation, resumeBaktaAnnotation,
   loadBaktaState, deleteBaktaState, groupFeaturesByType,
   ingestBaktaResults, buildIngestEntries,
-  type BaktaJobOptions, type BaktaAnnotationSummary,
+  startServerBaktaRun, waitForServerBaktaRun, summaryFromServerRun,
+  type BaktaJobOptions, type BaktaAnnotationSummary, type BaktaPersistedState,
   type IngestResponse, type BaktaProteinFeature, type BaktaWorkflowMode,
   detectSequenceType, PROTEIN_BAKTFOLD_SUPPORTED, PROTEIN_BAKTFOLD_UNSUPPORTED_MESSAGE,
 } from '../api/bakta.ts'
@@ -119,6 +120,11 @@ export function useBaktaAnalysis(
     // is actually what's in flight or completed.
     baktaWorkflowMode.value = persisted.workflow_mode ?? 'bakta'
 
+    if (persisted.origin === 'server') {
+      restoreServerRun(persisted)
+      return
+    }
+
     if (persisted.status === 'SUCCESSFUL') {
       baktaProgressPercent.value = 100
       baktaProgressLabel.value   = 'Done'
@@ -195,6 +201,81 @@ export function useBaktaAnalysis(
         })
   }
 
+  // ── Server-side runs (protein input) ───────────────────────────────────────
+
+  /** Shows a finished server run (its annotations were added by the server). */
+  function showServerResult(state: BaktaPersistedState) {
+    baktaResult.value         = summaryFromServerRun(state)
+    baktaIngestResult.value   = state.ingest ?? null
+    baktaProgressPercent.value = 100
+    baktaProgressLabel.value  = state.progress_label || 'Done'
+  }
+
+  /** Follows a server run until it has finished. Anyone with the job link may
+   *  watch; the run itself continues on the server either way. */
+  async function followServerRun() {
+    baktaAnalyzing.value       = true
+    baktaError.value           = ''
+    baktaAbortController.value = new AbortController()
+    try {
+      const finished = await waitForServerBaktaRun(
+          jobId.value,
+          (stage, pct) => { baktaProgressLabel.value = stage; baktaProgressPercent.value = pct },
+          baktaAbortController.value.signal,
+      )
+      showServerResult(finished)
+    } catch (e) {
+      baktaError.value = e instanceof Error && e.message === 'Aborted'
+          ? 'Stopped following the run – it continues on the server. Reload the page to see its progress.'
+          : (e instanceof Error ? e.message : 'Bakta analysis failed.')
+    } finally {
+      baktaAnalyzing.value       = false
+      baktaAbortController.value = null
+    }
+  }
+
+  function restoreServerRun(persisted: BaktaPersistedState) {
+    if (persisted.status === 'SUCCESSFUL') {
+      showServerResult(persisted)
+      return
+    }
+    if (persisted.status === 'ERROR') {
+      baktaError.value = persisted.error_message || 'Bakta job previously ended with status: ERROR'
+      baktaProgressPercent.value = persisted.progress_percent
+      baktaProgressLabel.value   = persisted.progress_label
+      return
+    }
+    baktaProgressPercent.value = persisted.progress_percent
+    baktaProgressLabel.value   = persisted.progress_label
+    followServerRun()
+  }
+
+  /** Protein input: the AI-DB server runs Bakta (and adds the annotations). */
+  async function runOnServer(sequences: any[]) {
+    baktaAnalyzing.value       = true
+    baktaError.value           = ''
+    baktaResult.value          = null
+    baktaIngestResult.value    = null
+    baktaProgressPercent.value = 0
+    baktaProgressLabel.value   = 'Starting…'
+    try {
+      const started = await startServerBaktaRun(jobId.value, {
+        workflow:   baktaWorkflowMode.value,
+        // The view adds the AI-DB annotations DB matches when re-checking is on
+        recheck:    sequences.some(s => s.annotation_source === 'aidb_db'),
+        contribute: autoIngestAnnotations.value,
+      })
+      baktaProgressLabel.value   = started.progress_label
+      baktaProgressPercent.value = started.progress_percent
+    } catch (e) {
+      baktaError.value           = e instanceof Error ? e.message : 'Starting Bakta failed.'
+      baktaAnalyzing.value       = false
+      baktaAbortController.value = null
+      return
+    }
+    await followServerRun()
+  }
+
   // ── Run annotation ─────────────────────────────────────────────────────────
 
   async function analyzeWithBakta() {
@@ -223,6 +304,12 @@ export function useBaktaAnalysis(
     if (baktaSpecies.value.trim()) config.species = baktaSpecies.value.trim()
 
     trackForwardToBakta(baktaWorkflowMode.value, sequences.length, autoIngestAnnotations.value)
+
+    // Protein input runs on the AI-DB server; nucleotide input still in the browser
+    if (detectSequenceType(sequences) === 'protein') {
+      await runOnServer(sequences)
+      return
+    }
 
     try {
       baktaResult.value = await runBaktaAnnotation(

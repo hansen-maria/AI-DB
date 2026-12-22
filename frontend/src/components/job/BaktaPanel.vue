@@ -208,8 +208,8 @@ const emit = defineEmits<{
 
       <!-- Results -->
       <div v-if="result && !analyzing" class="bakta-results">
-        <!-- Web viewer link -->
-        <a :href="result.webViewerUrl" target="_blank" class="bakta-viewer-link">
+        <!-- Web viewer link (needs the Bakta secret: only runs of this web interface, owner only) -->
+        <a v-if="result.webViewerUrl" :href="result.webViewerUrl" target="_blank" class="bakta-viewer-link">
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"
                fill="none" stroke="currentColor" stroke-width="2">
             <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>

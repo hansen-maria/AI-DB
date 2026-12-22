@@ -1438,6 +1438,19 @@ export interface BaktaPersistedState {
   workflow_mode?: BaktaWorkflowMode
   /** Only set for the protein + baktfold two-step chain (see BaktaWorkflowStage). */
   workflow_stage?: BaktaWorkflowStage
+  /** 'browser' (this web interface drives the run) | 'server' (POST …/bakta/run).
+   *  Absent in states saved before server runs existed → browser. */
+  origin?: 'browser' | 'server'
+  /** Server runs: number of sequences sent to Bakta */
+  submitted_count?: number | null
+  /** Server runs: why the run failed */
+  error_message?: string | null
+  /** Server runs: whether the results are added to the AI-DB annotations DB */
+  contribute?: boolean | null
+  /** Server runs: whether AI-DB annotations DB matches were sent along */
+  recheck?: boolean | null
+  /** Server runs: result of adding the annotations to the AI-DB annotations DB */
+  ingest?: IngestResponse | null
 }
 
 /**
@@ -1480,7 +1493,9 @@ export async function loadBaktaState(
       return null
     }
     const data = await resp.json()
-    return data.state as BaktaPersistedState
+    const state = data.state as BaktaPersistedState
+    // The secret is only sent to the owner of browser runs
+    return { ...state, bakta_secret: state.bakta_secret ?? '' }
   } catch (e) {
     console.warn('[Bakta] State load error:', e)
     return null
@@ -1495,6 +1510,102 @@ export async function deleteBaktaState(aidbJobId: string): Promise<void> {
     await fetch(`${API_BASE}/job/${aidbJobId}/bakta`, { method: 'DELETE' })
   } catch (e) {
     console.warn('[Bakta] State delete error:', e)
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Server-side runs  (protein input)
+// API: POST /api/job/{aidbJobId}/bakta/run, then GET /api/job/{aidbJobId}/bakta
+//
+// The AI-DB server talks to Bakta, keeps the Bakta secret and adds the
+// annotations to the AI-DB annotations DB itself (same verification as the
+// ingest route). The run continues when the tab is closed.
+// ═══════════════════════════════════════════════════════════════════════════
+
+export interface BaktaRunRequest {
+  workflow: BaktaWorkflowMode
+  /** Also send the AI-DB annotations DB matches (re-check) */
+  recheck: boolean
+  /** Add the results to the AI-DB annotations DB */
+  contribute: boolean
+}
+
+const SERVER_RUN_POLL_MS = 5_000
+
+/** Error text of a failed AI-DB API response (`detail` of an ErrorResponse). */
+async function apiErrorText(resp: Response, fallback: string): Promise<string> {
+  const text = await resp.text().catch(() => '')
+  try {
+    const detail = (JSON.parse(text) as { detail?: string }).detail
+    if (detail) return detail
+  } catch { /* not JSON */ }
+  return text || `${fallback} (${resp.status})`
+}
+
+/** Starts a server-side Bakta run for the job's unmatched protein sequences. */
+export async function startServerBaktaRun(
+    aidbJobId: string,
+    request: BaktaRunRequest,
+): Promise<BaktaPersistedState> {
+  const resp = await fetch(`${API_BASE}/job/${aidbJobId}/bakta/run`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(request),
+  })
+  if (!resp.ok) throw new Error(await apiErrorText(resp, 'Starting Bakta failed'))
+  const data = await resp.json()
+  return data.state as BaktaPersistedState
+}
+
+/**
+ * Polls a server-side run until it is SUCCESSFUL (returns its state) or
+ * ERROR (throws with the server's reason). Aborting only stops polling –
+ * the run continues on the server.
+ */
+export async function waitForServerBaktaRun(
+    aidbJobId: string,
+    onProgress: BaktaProgressCallback,
+    signal?: AbortSignal,
+): Promise<BaktaPersistedState> {
+  for (;;) {
+    if (signal?.aborted) throw new Error('Aborted')
+    const state = await loadBaktaState(aidbJobId)
+    if (state) {
+      onProgress(state.progress_label, state.progress_percent)
+      if (state.status === 'SUCCESSFUL') return state
+      if (state.status === 'ERROR') {
+        throw new Error(state.error_message || 'Bakta job ended with status: ERROR')
+      }
+    }
+    await new Promise(r => setTimeout(r, SERVER_RUN_POLL_MS))
+  }
+}
+
+/** Summary of a finished server run, for the results view. */
+export function summaryFromServerRun(state: BaktaPersistedState): BaktaAnnotationSummary {
+  let summary: Partial<BaktaAnnotationSummary> = {}
+  if (state.result_json) {
+    try { summary = JSON.parse(state.result_json) as BaktaAnnotationSummary } catch { /* ignore */ }
+  }
+  let files: BaktaProteinsResultFiles | undefined
+  if (state.result_files_json) {
+    try { files = JSON.parse(state.result_files_json) as BaktaProteinsResultFiles } catch { /* ignore */ }
+  }
+  const workflowMode = state.workflow_mode ?? 'bakta'
+  return {
+    ...summary,
+    jobID: state.bakta_job_id,
+    secret: '',
+    jobStatus: state.status,
+    sequenceType: 'protein',
+    workflowMode,
+    ...(files && workflowMode === 'baktfold'
+        ? { resultFilesBaktfold: files as BaktfoldResultFiles }
+        : {}),
+    ...(files && workflowMode !== 'baktfold' ? { resultFilesProtein: files } : {}),
+    // Server runs keep the Bakta secret on the server, so there is no viewer link
+    webViewerUrl: '',
   }
 }
 
