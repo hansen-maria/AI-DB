@@ -3,7 +3,7 @@
 Command-line client for [AI-DB](https://ai-db.computational.bio), the hash-based,
 alignment-free annotation service for bacterial proteins.
 
-> Work in progress (currently: v0.1).
+> Work in progress (currently: v0.2).
 
 ## Installation
 
@@ -14,7 +14,7 @@ attached to the [GitHub releases](https://github.com/hansen-maria/AI-DB/releases
 ```bash
 # Linux / macOS – the exact command is shown in the release notes
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/hansen-maria/AI-DB/releases/download/aidb-cli-v0.1.0/aidb-cli-installer.sh | sh
+  https://github.com/hansen-maria/AI-DB/releases/download/aidb-cli-v0.2.0/aidb-cli-installer.sh | sh
 ```
 
 From source (Rust toolchain required):
@@ -66,7 +66,37 @@ aidb identify proteins.faa -f tsv,gff3 -d results/
 aidb identify data/*.faa -f fasta --only unmatched -d unmatched/
 ```
 
-`aidb identify` was called `aidb annotate` in v0.1.0
+`aidb identify` was called `aidb annotate` in v0.1 – `aidb annotate` now
+also forwards the unmatched proteins to Bakta (next section).
+
+Batches larger than the server's limit of active jobs per owner (shown by
+`aidb status`) are fine: the CLI waits for a free slot before each upload.
+
+## Annotating the unmatched proteins with Bakta
+
+```bash
+# identify + Bakta for every protein without a match, in one step
+aidb annotate proteins.faa -f tsv -d results/
+#   results/proteins_annotations.tsv            AI-DB (hash lookup)
+#   results/proteins_bakta.tsv / .json / .faa   Bakta, for the unmatched proteins
+#   results/proteins_bakta_hypotheticals.tsv
+
+# also re-check proteins found only in the AI-DB annotations DB
+aidb annotate proteins.faa --recheck -d results/
+
+# keep the Bakta annotations out of the AI-DB annotations DB
+aidb annotate proteins.faa --no-contribute -d results/
+```
+
+The AI-DB server runs Bakta: it keeps running when the CLI stops (Ctrl+C only stops waiting) and the Bakta access data never leave the server. By default the annotations are added to the AI-DB annotations DB, so later lookups find them – only MD5 hashes and annotations are stored, never the sequences. Jobs where every protein was found are not forwarded. `--baktfold` (Bakta + Baktfold) is refused until the Bakta Web API offers Baktfold for proteins.
+
+Step by step, e.g. for a job identified earlier or after Ctrl+C:
+
+```bash
+aidb job bakta run 3f2b8c1e-…              # start, returns right away
+aidb job bakta status 3f2b8c1e-… --wait    # progress; exit 5 if Bakta failed
+aidb job bakta download 3f2b8c1e-… -d results/
+```
 
 Inputs and output paths are checked before the first upload; existing result
 files are only replaced with `--force`. Exit code 0 means every file was
@@ -148,6 +178,7 @@ for parsing.
 | 7    | server not reachable or temporarily failing   |
 | 8    | input rejected                                |
 | 9    | partially successful batch                    |
+| 130  | interrupted (Ctrl+C) while waiting            |
 
 ## Support
 

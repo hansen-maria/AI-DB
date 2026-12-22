@@ -1,7 +1,7 @@
 [package]
 name = "aidb-cli"
-version = "0.1.0"
-description = "Command-line client for AI-DB, hash-based annotation of bacterial proteins"
+version = "0.2.0"
+description = "Command-line client for AI-DB, hash-based identification of bacterial proteins"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
