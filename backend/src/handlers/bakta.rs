@@ -27,9 +27,10 @@ use axum_extra::extract::CookieJar;
 
 use chrono::{DateTime, Utc};
 
-use crate::auth::authorize_owner;
+use crate::auth::{authorize_owner, owner_from_request, validate_owner};
 use crate::services::bakta_runner::{
-    looks_like_protein, select_sequences, spawn_claimed, BAKTFOLD_UNSUPPORTED_MESSAGE,
+    looks_like_protein, refresh_result_files, select_sequences, spawn_claimed,
+    BAKTFOLD_UNSUPPORTED_MESSAGE,
 };
 use crate::services::ingest::verify_and_ingest;
 
@@ -124,8 +125,12 @@ pub async fn save_bakta_job(
     Ok(Json(SaveBaktaJobResponse { saved: true }))
 }
 
-/// Load persisted Bakta job state.
-/// Returns 404 when no Bakta job has been started for this AI-DB job.
+/// Load the Bakta state of an AI-DB job (runs of the web interface and of
+/// the server). Returns 404 when no Bakta run has been started for the job.
+///
+/// The Bakta secret is only sent to the owner, and only for runs of the web
+/// interface (it needs it to continue polling); server runs keep it on the
+/// server. For finished server runs, expired result links are renewed.
 #[utoipa::path(
     get,
     path = "/api/job/{job_id}/bakta",
@@ -139,22 +144,46 @@ pub async fn save_bakta_job(
 )]
 pub async fn get_bakta_job(
     State(state): State<AppState>,
+    jar: CookieJar,
+    headers: HeaderMap,
     Path(job_id): Path<String>,
-) -> Result<Json<BaktaJobStateResponse>, (StatusCode, Json<ErrorResponse>)> {
-    match state.load_bakta_job(&job_id) {
-        Ok(Some(stored)) => Ok(Json(BaktaJobStateResponse { state: stored })),
-        Ok(None) => Err((
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse::new(format!(
-                "No Bakta state found for job {job_id}"
-            ))),
-        )),
+) -> Result<Json<BaktaJobStateResponse>, ApiError> {
+    let requester = owner_from_request(&jar, &headers);
+    let is_owner = state
+        .jobs()
+        .get(&job_id)
+        .is_some_and(|job| validate_owner(job.owner_id.as_ref(), requester.as_ref()));
+
+    let mut stored = match state.load_bakta_job(&job_id) {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                format!("No Bakta state found for job {job_id}"),
+            ))
+        }
         Err(e) => {
             tracing::error!("Failed to load bakta state for job {job_id}: {e}");
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse::new(e)),
-            ))
+            return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, e));
+        }
+    };
+
+    refresh_result_files(&state, &mut stored).await;
+    if !is_owner || stored.origin == BAKTA_ORIGIN_SERVER {
+        redact_secret(&mut stored);
+    }
+    Ok(Json(BaktaJobStateResponse { state: stored }))
+}
+
+/// Removes the Bakta secret, also from the summary the web interface stored
+/// (`secret`, and `webViewerUrl`, which contains it).
+fn redact_secret(stored: &mut StoredBaktaJob) {
+    stored.bakta_secret.clear();
+    if let Some(summary) = stored.result_json.as_deref() {
+        if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(summary) {
+            map.remove("secret");
+            map.remove("webViewerUrl");
+            stored.result_json = Some(serde_json::Value::Object(map).to_string());
         }
     }
 }
@@ -413,4 +442,57 @@ pub async fn start_bakta_run(
         StatusCode::ACCEPTED,
         Json(BaktaJobStateResponse { state: run }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(origin: &str, updated_at: &str) -> StoredBaktaJob {
+        StoredBaktaJob {
+            job_id: "j".to_string(),
+            bakta_job_id: "b".to_string(),
+            bakta_secret: "top-secret".to_string(),
+            sequence_type: "protein".to_string(),
+            status: "RUNNING".to_string(),
+            progress_label: String::new(),
+            progress_percent: 30,
+            result_files_json: None,
+            result_json: Some(
+                r#"{"jobID":"b","secret":"top-secret","webViewerUrl":"https://x?secret=top-secret","stats":{}}"#
+                    .to_string(),
+            ),
+            workflow_mode: "bakta".to_string(),
+            workflow_stage: None,
+            origin: origin.to_string(),
+            submitted_count: None,
+            error_message: None,
+            contribute: None,
+            recheck: None,
+            ingest: None,
+            created_at: updated_at.to_string(),
+            updated_at: updated_at.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_secret_is_removed_everywhere() {
+        let mut state = stored(BAKTA_ORIGIN_BROWSER, "2026-12-21T10:00:00+00:00");
+        redact_secret(&mut state);
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(!json.contains("top-secret"), "{json}");
+        assert!(json.contains("stats"));
+    }
+
+    #[test]
+    fn only_old_browser_runs_are_stale() {
+        let old = (Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
+        let recent = Utc::now().to_rfc3339();
+        assert!(is_stale_browser_run(&stored(BAKTA_ORIGIN_BROWSER, &old)));
+        assert!(!is_stale_browser_run(&stored(
+            BAKTA_ORIGIN_BROWSER,
+            &recent
+        )));
+        assert!(!is_stale_browser_run(&stored(BAKTA_ORIGIN_SERVER, &old)));
+    }
 }

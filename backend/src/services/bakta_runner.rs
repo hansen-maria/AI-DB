@@ -306,6 +306,74 @@ pub fn resume_unfinished(state: &AppState) {
     }
 }
 
+// ── Fresh result links ───────────────────────────────────────────────────────
+
+/// Result links of Bakta are presigned and expire. Links older than this are
+/// renewed when the state of a finished server run is read.
+const RESULT_LINK_MAX_AGE_MINUTES: i64 = 10;
+
+/// Renews the result file links of a finished server run (best effort: on
+/// failure the stored links are kept).
+pub async fn refresh_result_files(state: &AppState, run: &mut StoredBaktaJob) {
+    if run.origin != crate::models::BAKTA_ORIGIN_SERVER
+        || run.status != BAKTA_STATUS_SUCCESSFUL
+        || run.bakta_job_id.is_empty()
+        || run.bakta_secret.is_empty()
+    {
+        return;
+    }
+    let fresh_enough = DateTime::parse_from_rfc3339(&run.updated_at)
+        .map(|t| Utc::now() - t.with_timezone(&Utc))
+        .map(|age| age < chrono::Duration::minutes(RESULT_LINK_MAX_AGE_MINUTES))
+        .unwrap_or(false);
+    if fresh_enough {
+        return;
+    }
+    let forwarding = state.forwarding();
+    let Some(api) = forwarding.api.as_ref() else {
+        return;
+    };
+    let job = JobRef {
+        job_id: run.bakta_job_id.clone(),
+        secret: run.bakta_secret.clone(),
+    };
+    match api.result_files(&job).await {
+        Ok(files) => {
+            run.result_files_json = serde_json::to_string(&files).ok();
+            run.result_json = run
+                .result_json
+                .as_deref()
+                .map(|summary| with_files(summary, &run.workflow_mode, &files));
+            run.updated_at = Utc::now().to_rfc3339();
+            RunStore::save(state, run);
+        }
+        Err(e) => tracing::warn!(
+            "Cannot renew the Bakta result links of job {}: {e}",
+            run.job_id
+        ),
+    }
+}
+
+/// `summary` (JSON) with its result file links replaced by `files`.
+fn with_files(
+    summary: &str,
+    workflow_mode: &str,
+    files: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let key = if workflow_mode == crate::models::BAKTA_WORKFLOW_BAKTFOLD {
+        "resultFilesBaktfold"
+    } else {
+        "resultFilesProtein"
+    };
+    match serde_json::from_str::<serde_json::Value>(summary) {
+        Ok(mut value) if value.is_object() => {
+            value[key] = serde_json::to_value(files).unwrap_or_default();
+            value.to_string()
+        }
+        _ => summary.to_string(),
+    }
+}
+
 // ── The run itself ───────────────────────────────────────────────────────────
 
 /// Takes a run from its current state to SUCCESSFUL or ERROR and returns
@@ -780,6 +848,17 @@ mod tests {
         assert!(looks_like_protein(&seq("MKLVEQ")));
         assert!(!looks_like_protein(&seq("ATGCGTACGTTAGC")));
         assert!(!looks_like_protein(&[]));
+    }
+
+    #[test]
+    fn renewed_links_replace_the_ones_in_the_summary() {
+        let files = BTreeMap::from([("json".to_string(), "https://s3/new.json".to_string())]);
+        let summary = r#"{"jobID":"b1","resultFilesProtein":{"json":"https://s3/old.json"}}"#;
+        let updated: serde_json::Value =
+            serde_json::from_str(&with_files(summary, "bakta", &files)).unwrap();
+        assert_eq!(updated["resultFilesProtein"]["json"], "https://s3/new.json");
+        assert_eq!(updated["jobID"], "b1");
+        assert_eq!(with_files("not json", "bakta", &files), "not json");
     }
 
     #[test]
