@@ -125,12 +125,13 @@ pub enum Command {
         wait: bool,
     },
 
-    /// Submit, wait and download in one step
+    /// Identify proteins by hash: submit, wait and download in one step
     ///
     /// One job per file; results are saved next to each other in --dir,
-    /// named after the input files. Exits with 0 when all jobs completed,
+    /// named after the input files. Unmatched proteins are not forwarded –
+    /// use `aidb annotate` for that. Exits with 0 when all jobs completed,
     /// 5 when all failed and 9 when some failed.
-    Annotate {
+    Identify {
         /// Protein FASTA files (plain or gzipped)
         #[arg(required = true, value_name = "FASTA")]
         files: Vec<PathBuf>,
@@ -608,7 +609,7 @@ mod tests {
         assert!(Cli::try_parse_from(["aidb", "download", job, "--stdout", "-d", "out"]).is_err());
         assert!(Cli::try_parse_from(["aidb", "download", job, "--ec-class", "9"]).is_err());
         assert!(Cli::try_parse_from(["aidb", "jobs", "--all", "--limit", "5"]).is_err());
-        assert!(Cli::try_parse_from(["aidb", "annotate"]).is_err());
+        assert!(Cli::try_parse_from(["aidb", "identify"]).is_err());
     }
 
     #[test]
@@ -621,7 +622,7 @@ mod tests {
             clap_complete::generate(shell, &mut Cli::command(), "aidb", &mut script);
             let script = String::from_utf8(script).unwrap();
             assert!(script.contains("aidb"), "{shell}");
-            assert!(script.contains("annotate"), "{shell}");
+            assert!(script.contains("identify"), "{shell}");
         }
         assert!(Cli::try_parse_from(["aidb", "completions", "tcsh"]).is_err());
     }

@@ -60,11 +60,13 @@ Tokens are saved per server in `~/.config/aidb/credentials.toml` (Windows:
 
 ```bash
 # Submit, wait, download: results/proteins_annotations.tsv and .gff3
-aidb annotate proteins.faa -f tsv,gff3 -d results/
+aidb identify proteins.faa -f tsv,gff3 -d results/
 
 # A whole folder, only the unmatched sequences as FASTA (for Bakta or Psos)
-aidb annotate data/*.faa -f fasta --only unmatched -d unmatched/
+aidb identify data/*.faa -f fasta --only unmatched -d unmatched/
 ```
+
+`aidb identify` was called `aidb annotate` in v0.1.0
 
 Inputs and output paths are checked before the first upload; existing result
 files are only replaced with `--force`. Exit code 0 means every file was

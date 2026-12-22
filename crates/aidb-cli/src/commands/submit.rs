@@ -1,6 +1,6 @@
 //! `aidb submit <FASTA>…` – upload protein FASTA files as new jobs.
 //!
-//! The upload helper is shared with `aidb annotate`: before each upload it
+//! The upload helper is shared with `aidb identify`: before each upload it
 //! waits until the server's limit of active jobs per owner leaves room.
 
 use std::io::{self, IsTerminal};

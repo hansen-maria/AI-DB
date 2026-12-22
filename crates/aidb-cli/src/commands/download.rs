@@ -1,6 +1,6 @@
 //! `aidb download <JOB>` – save the result files of a completed job.
 //!
-//! The saving logic is shared with `aidb annotate`.
+//! The saving logic is shared with `aidb identify` and `aidb annotate`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

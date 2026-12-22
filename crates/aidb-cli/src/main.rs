@@ -2,7 +2,7 @@
 //! aidb – command-line client for AI-DB
 //!
 //! Commands: `status`, `db info`, `auth init|import|show`, `submit`,
-//! `job show|wait`, `jobs`, `download`, `annotate` (CLI concept v0.1). Input
+//! `job show|wait`, `jobs`, `download`, `identify` (CLI concept v0.2). Input
 //! is restricted to protein FASTA, matching the published scope.
 //! ============================================================================
 
@@ -25,9 +25,9 @@ use aidb_client::Client;
 use clap::{CommandFactory, Parser};
 
 use crate::cli::{AuthCommand, Cli, Command, DbCommand, JobCommand};
-use crate::commands::annotate::AnnotateArgs;
 use crate::commands::auth::AuthContext;
 use crate::commands::download::DownloadArgs;
+use crate::commands::identify::IdentifyArgs;
 use crate::commands::job::WaitArgs;
 use crate::commands::jobs::JobsArgs;
 use crate::commands::submit::SubmitOptions;
@@ -153,14 +153,14 @@ async fn run(cli: Cli) -> Result<()> {
             };
             commands::download::run(&client(Some(token))?, args).await?
         }
-        Command::Annotate {
+        Command::Identify {
             files,
             out,
             filter,
             max_wait,
         } => {
             let token = saved_token(&server)?.ok_or_else(|| CliError::NoToken(server.clone()))?;
-            let args = AnnotateArgs {
+            let args = IdentifyArgs {
                 files: &files,
                 out: &out,
                 filter: &filter,
@@ -168,7 +168,7 @@ async fn run(cli: Cli) -> Result<()> {
                 output,
                 quiet,
             };
-            commands::annotate::run(&client(Some(token))?, args).await?
+            commands::identify::run(&client(Some(token))?, args).await?
         }
     }
     Ok(())
