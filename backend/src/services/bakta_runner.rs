@@ -60,6 +60,10 @@ const MAX_STATUS_FAILURES: u32 = 5;
 /// Longest Bakta log excerpt kept in an error message
 const MAX_LOG_CHARS: usize = 1500;
 
+/// Retries of a start that Bakta answers with "Job not found" (the job was
+/// just created and is not visible yet); with doubling pauses ~30 s in total.
+const START_RETRIES: u32 = 4;
+
 /// Settings of the server-side runs, from the environment.
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -67,6 +71,9 @@ pub struct RunnerConfig {
     pub max_wait: Duration,
     /// Unfinished runs per owner
     pub max_runs_per_owner: usize,
+    /// First pause before starting a Bakta job again that Bakta does not
+    /// know yet ("Job not found"); doubles with each retry.
+    pub start_retry_delay: Duration,
 }
 
 impl Default for RunnerConfig {
@@ -75,6 +82,7 @@ impl Default for RunnerConfig {
             poll_interval: Duration::from_secs(15),
             max_wait: Duration::from_secs(120 * 60),
             max_runs_per_owner: 2,
+            start_retry_delay: Duration::from_secs(2),
         }
     }
 }
@@ -141,6 +149,7 @@ impl Forwarding {
                 defaults.max_runs_per_owner as u64,
             )
             .max(1) as usize,
+            start_retry_delay: defaults.start_retry_delay,
         };
         let parallel = env_number("AI_DB_BAKTA_MAX_PARALLEL", 2).max(1) as usize;
         Self {
@@ -464,7 +473,7 @@ async fn drive_inner<A: BaktaApi, S: RunStore>(
         api.upload(&link, fasta(&sequences)).await?;
 
         update(store, run, "Starting Bakta…", 25)?;
-        api.start_job(&init.job, WORKFLOW_BAKTA_PROTEINS).await?;
+        start_with_retries(api, &init.job, &run.job_id, config).await?;
         run.status = BAKTA_STATUS_RUNNING.to_string();
         run.workflow_stage = None;
         update(store, run, "Bakta is annotating the proteins…", 25)?;
@@ -558,6 +567,36 @@ async fn drive_inner<A: BaktaApi, S: RunStore>(
     update(store, run, &label, 100)
 }
 
+/// Starts the Bakta job. Right after init and upload, Bakta sometimes does
+/// not know the job yet and answers "Job not found"; that is retried with
+/// growing pauses, every other error ends the run.
+async fn start_with_retries<A: BaktaApi>(
+    api: &A,
+    job: &JobRef,
+    aidb_job_id: &str,
+    config: &RunnerConfig,
+) -> Result<(), String> {
+    let mut delay = config.start_retry_delay;
+    let mut attempt = 0;
+    loop {
+        match api.start_job(job, WORKFLOW_BAKTA_PROTEINS).await {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < START_RETRIES && e.to_lowercase().contains("not found") => {
+                attempt += 1;
+                tracing::warn!(
+                    "Bakta job {} of AI-DB job {aidb_job_id} not startable yet \
+                     (attempt {attempt}): {e}; retrying in {} s",
+                    job.job_id,
+                    delay.as_secs_f32()
+                );
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Start of the run (`created_at`), now if unreadable.
 fn run_started(run: &StoredBaktaJob) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(&run.created_at)
@@ -597,6 +636,8 @@ mod tests {
         final_status: &'static str,
         polls: AtomicUsize,
         uploaded: Mutex<Vec<u8>>,
+        /// Starts answered with "Job not found" before one succeeds
+        start_failures: AtomicUsize,
     }
 
     impl FakeBakta {
@@ -606,7 +647,13 @@ mod tests {
                 final_status,
                 polls: AtomicUsize::new(0),
                 uploaded: Mutex::new(Vec::new()),
+                start_failures: AtomicUsize::new(0),
             }
+        }
+
+        fn failing_starts(self, count: usize) -> Self {
+            self.start_failures.store(count, Ordering::SeqCst);
+            self
         }
     }
 
@@ -631,6 +678,11 @@ mod tests {
         }
 
         async fn start_job(&self, _job: &JobRef, _kind: &str) -> Result<(), String> {
+            let left = self.start_failures.load(Ordering::SeqCst);
+            if left > 0 {
+                self.start_failures.store(left - 1, Ordering::SeqCst);
+                return Err(r#"Bakta API start failed (400 Bad Request): "Job not found""#.into());
+            }
             Ok(())
         }
 
@@ -721,7 +773,25 @@ mod tests {
             poll_interval: Duration::from_millis(1),
             max_wait: Duration::from_secs(60),
             max_runs_per_owner: 2,
+            start_retry_delay: Duration::from_millis(1),
         }
+    }
+
+    #[tokio::test]
+    async fn a_job_bakta_does_not_know_yet_is_started_again() {
+        let api = FakeBakta::new(0, "successful").failing_starts(2);
+        let store = FakeStore::default();
+        let run = drive(&api, &store, new_run(false), &fast()).await.unwrap();
+        assert_eq!(run.status, BAKTA_STATUS_SUCCESSFUL);
+    }
+
+    #[tokio::test]
+    async fn starting_gives_up_after_the_retries() {
+        let api = FakeBakta::new(0, "successful").failing_starts(10);
+        let store = FakeStore::default();
+        let run = drive(&api, &store, new_run(false), &fast()).await.unwrap();
+        assert_eq!(run.status, BAKTA_STATUS_ERROR);
+        assert!(run.error_message.unwrap().contains("Job not found"));
     }
 
     #[tokio::test]
