@@ -30,8 +30,9 @@ pub mod stats;
 ///
 /// The contract covers `/api/health`, `/api/db/info`, `POST /api/job/`,
 /// `/api/job/{id}` (GET, PATCH, DELETE), `/api/job/{id}/retry`,
-/// `/download/{format}`, `/stats`, `/stats/export`, `/sequence/{seq_id}` and
-/// `/api/jobs/` (GET, DELETE).
+/// `/download/{format}`, `/stats`, `/stats/export`, `/sequence/{seq_id}`,
+/// `/api/jobs/` (GET, DELETE) and, since the CLI forwards to Bakta (aidb-cli
+/// 0.2), `POST /api/job/{id}/bakta/run` and `GET /api/job/{id}/bakta`.
 ///
 /// Bump it for incompatible changes to these routes:
 /// * a route is removed or renamed;
@@ -46,8 +47,9 @@ pub mod stats;
 ///   `bakrep_db`);
 /// * removing optional response fields (e.g. `annotation_status`);
 /// * routes used only by the web frontend, which is deployed together with
-///   the backend (`/bakta*`, `/psos*`, `/api/auth/token`) – once the CLI uses
-///   Bakta/Psos routes, they become part of the contract;
+///   the backend (`POST`/`DELETE /bakta`, `/bakta/ingest`, `/psos*`,
+///   `/api/auth/token`) – once the CLI uses one of them, it becomes part of
+///   the contract;
 /// * admin routes (`/api/admin/*`).
 ///
 /// Clients ignore unknown fields and read optional fields with defaults.

@@ -7,6 +7,7 @@
 //! * `summary_json` – the summary the web interface shows for a finished run
 //!   (same shape as `BaktaAnnotationSummary` in bakta.ts: stats, the first
 //!   features, result file URLs).
+//!
 //! ============================================================================
 
 use std::collections::BTreeMap;

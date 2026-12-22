@@ -15,6 +15,7 @@ use std::{
 };
 
 use crate::models::{JobResponse, JobStatus};
+use crate::services::bakta_runner::Forwarding;
 use crate::storage;
 
 /// Default path for jobs database
@@ -85,6 +86,8 @@ pub struct AppState {
     /// Jobs per owner that may be pending or processing at the same time
     /// (`AI_DB_MAX_ACTIVE_JOBS`); `None` = no limit.
     max_active_jobs: Option<usize>,
+    /// Server-side Bakta runs (configuration, queue, running jobs)
+    forwarding: Arc<Forwarding>,
 }
 
 impl AppState {
@@ -264,6 +267,7 @@ impl AppState {
             bakrep_db_path,
             custom_schema_ready: Arc::new(AtomicBool::new(false)),
             max_active_jobs,
+            forwarding: Arc::new(Forwarding::from_env()),
         };
 
         // Additive migration of the annotations DB (status / provenance), if it exists
@@ -448,6 +452,11 @@ impl AppState {
     /// `None` = no limit.
     pub fn max_active_jobs(&self) -> Option<usize> {
         self.max_active_jobs
+    }
+
+    /// Server-side Bakta runs
+    pub fn forwarding(&self) -> Arc<Forwarding> {
+        Arc::clone(&self.forwarding)
     }
 
     /// Number of jobs of `owner_id` that are pending or processing.

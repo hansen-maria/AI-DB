@@ -39,6 +39,10 @@ services:
       - ADMIN_KPI_SECRET=${ADMIN_KPI_SECRET:-}
       # Jobs per owner that may be pending/processing at once (0 = no limit)
       - AI_DB_MAX_ACTIVE_JOBS=${AI_DB_MAX_ACTIVE_JOBS:-10}
+      # Server-side forwarding to Bakta (POST /api/job/{id}/bakta/run)
+      - AI_DB_BAKTA_FORWARDING=${AI_DB_BAKTA_FORWARDING:-on}
+      - AI_DB_BAKTA_MAX_PARALLEL=${AI_DB_BAKTA_MAX_PARALLEL:-2}
+      - AI_DB_MAX_ACTIVE_BAKTA_RUNS=${AI_DB_MAX_ACTIVE_BAKTA_RUNS:-2}
     volumes:
       - /mnt/bakta-db/db:/bakta-db:ro
       - /mnt/bakta-db/bakrep:/bakrep-db:ro

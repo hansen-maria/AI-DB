@@ -42,6 +42,7 @@ use crate::handlers::{
     delete_psos_results, download_job, export_job_stats, get_auth_token, get_bakta_job, get_job,
     get_job_stats, get_kpi_overview, get_psos_results, get_sequence, health_check,
     ingest_bakta_results, list_jobs, rename_job, retry_job, save_bakta_job, save_psos_results,
+    start_bakta_run,
 };
 use crate::models::{
     AuthTokenResponse, BaktaJobStateResponse, BulkDeleteRequest, BulkDeleteResponse,
@@ -94,7 +95,7 @@ use crate::state::AppState;
     tags(
         (name = "Jobs", description = "Annotation job management - create and query jobs (viewing by job ID, changes owner-only)"),
         (name = "psos", description = "Psos analysis results storage (read by anyone with the job ID, write owner-only)"),
-        (name = "bakta", description = "Bakta job state persistence (read by anyone with the job ID, write owner-only)"),
+        (name = "bakta", description = "Forwarding to Bakta: server-side runs and the state of runs (read by anyone with the job ID, starting and writing owner-only)"),
         (name = "Auth", description = "Owner token of the current browser session (web interface only, same-origin)"),
         (name = "admin", description = "Admin-only endpoints (X-Admin-Secret only)"),
         (name = "Health", description = "Health check and database info")
@@ -118,6 +119,7 @@ use crate::state::AppState;
         handlers::bakta::get_bakta_job,
         handlers::bakta::delete_bakta_job,
         handlers::bakta::ingest_bakta_results,
+        handlers::bakta::start_bakta_run,
         handlers::kpi::get_kpi_overview,
         handlers::health::health_check,
         handlers::health::db_info,
@@ -285,6 +287,9 @@ async fn main() {
 
     let state = AppState::new();
 
+    // Server-side Bakta runs interrupted by a restart continue
+    services::bakta_runner::resume_unfinished(&state);
+
     // CORS configuration
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::mirror_request())
@@ -346,6 +351,8 @@ async fn main() {
         )
         // Bakta → custom annotations ingest
         .route("/api/job/{job_id}/bakta/ingest", post(ingest_bakta_results))
+        // Server-side Bakta run
+        .route("/api/job/{job_id}/bakta/run", post(start_bakta_run))
         .route("/api/jobs/", get(list_jobs).delete(bulk_delete_jobs))
         // Shared jobs are read-only: owner check for every write/run/download
         .route_layer(middleware::from_fn_with_state(
@@ -435,6 +442,7 @@ mod tests {
             ("/api/job/{job_id}/bakta", "POST"),
             ("/api/job/{job_id}/bakta", "DELETE"),
             ("/api/job/{job_id}/bakta/ingest", "POST"),
+            ("/api/job/{job_id}/bakta/run", "POST"),
             ("/api/jobs/", "DELETE"),
         ] {
             assert_eq!(

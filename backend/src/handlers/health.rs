@@ -4,9 +4,11 @@
 
 use crate::handlers::jobs::MAX_UPLOAD_SIZE;
 use crate::models::{
-    BakrepDbHealth, BaktaDbHealth, DbInfoResponse, HealthCheckResponse, ServiceLimits, API_VERSION,
+    BakrepDbHealth, BaktaDbHealth, DbInfoResponse, ForwardingInfo, HealthCheckResponse,
+    ServiceLimits, API_VERSION,
 };
 use crate::services::annotation::{get_bakrep_db_release, get_bakta_db_release};
+use crate::services::bakta_runner::PROTEIN_BAKTFOLD_SUPPORTED;
 use crate::state::AppState;
 use axum::{extract::State, response::IntoResponse, Json};
 
@@ -60,7 +62,13 @@ pub async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
             max_active_jobs: state.max_active_jobs(),
             max_upload_bytes: MAX_UPLOAD_SIZE as u64,
         }),
-        forwarding: None,
+        forwarding: Some({
+            let enabled = state.forwarding().enabled();
+            ForwardingInfo {
+                bakta: enabled,
+                baktfold: enabled && PROTEIN_BAKTFOLD_SUPPORTED,
+            }
+        }),
     })
 }
 

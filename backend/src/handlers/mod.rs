@@ -11,7 +11,9 @@ pub mod psos;
 pub mod stats;
 pub mod token;
 
-pub use bakta::{delete_bakta_job, get_bakta_job, ingest_bakta_results, save_bakta_job};
+pub use bakta::{
+    delete_bakta_job, get_bakta_job, ingest_bakta_results, save_bakta_job, start_bakta_run,
+};
 pub use download::download_job;
 pub use health::{db_info, health_check};
 pub use jobs::{

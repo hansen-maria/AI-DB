@@ -6,9 +6,16 @@
 //!   GET    /api/job/{job_id}/bakta  → get_bakta_job
 //!   DELETE /api/job/{job_id}/bakta  → delete_bakta_job
 //!   POST   /api/job/{job_id}/bakta/ingest → ingest_bakta_results
+//!   POST   /api/job/{job_id}/bakta/run    → start_bakta_run
 //!
 //! Reading (GET) is public for anyone who knows the job ID (share link);
-//! save / delete / ingest require the job owner (cookie or API token).
+//! save / delete / ingest / run require the job owner (cookie or API token).
+//!
+//! Two kinds of runs share the state: runs the web interface drives itself
+//! (origin "browser", saved with POST …/bakta) and runs the server
+//! orchestrates (origin "server", started with POST …/bakta/run, see
+//! `services::bakta_runner`). While a server run is active, the web
+//! interface can neither overwrite nor delete its state.
 //! ============================================================================
 
 use axum::{
@@ -18,15 +25,52 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 
+use chrono::{DateTime, Utc};
+
 use crate::auth::authorize_owner;
+use crate::services::bakta_runner::{
+    looks_like_protein, select_sequences, spawn_claimed, BAKTFOLD_UNSUPPORTED_MESSAGE,
+};
 use crate::services::ingest::verify_and_ingest;
 
 use crate::models::{
-    BaktaJobStateResponse, ErrorResponse, IngestCustomAnnotationsRequest,
-    IngestCustomAnnotationsResponse, SaveBaktaJobRequest, SaveBaktaJobResponse,
+    BaktaJobStateResponse, BaktaRunRequest, ErrorResponse, IngestCustomAnnotationsRequest,
+    IngestCustomAnnotationsResponse, JobStatus, SaveBaktaJobRequest, SaveBaktaJobResponse,
+    StoredBaktaJob, BAKTA_ORIGIN_BROWSER, BAKTA_ORIGIN_SERVER, BAKTA_STATUS_INIT,
+    BAKTA_WORKFLOW_BAKTA, BAKTA_WORKFLOW_BAKTFOLD,
 };
 
 use crate::state::AppState;
+
+type ApiError = (StatusCode, Json<ErrorResponse>);
+
+fn api_error(status: StatusCode, detail: impl Into<String>) -> ApiError {
+    (status, Json(ErrorResponse::new(detail)))
+}
+
+/// A run the web interface started but stopped reporting on (tab closed)
+/// for this long no longer blocks a new run.
+const STALE_BROWSER_RUN_HOURS: i64 = 2;
+
+/// Refuses changes by the web interface while a server run is active.
+fn ensure_no_active_server_run(state: &AppState, job_id: &str) -> Result<(), ApiError> {
+    match state.load_bakta_job(job_id) {
+        Ok(Some(run)) if run.origin == BAKTA_ORIGIN_SERVER && run.is_active() => Err(api_error(
+            StatusCode::CONFLICT,
+            "A Bakta run on the server is in progress for this job",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `true` if an unfinished browser run has not reported for a while.
+fn is_stale_browser_run(run: &StoredBaktaJob) -> bool {
+    run.origin == BAKTA_ORIGIN_BROWSER
+        && DateTime::parse_from_rfc3339(&run.updated_at)
+            .map(|t| Utc::now() - t.with_timezone(&Utc))
+            .map(|age| age > chrono::Duration::hours(STALE_BROWSER_RUN_HOURS))
+            .unwrap_or(true)
+}
 
 /// Save (upsert) Bakta job state.
 /// Idempotent – called on every progress step and when the job finishes.
@@ -38,6 +82,7 @@ use crate::state::AppState;
     responses(
         (status = 200, description = "State saved",    body = SaveBaktaJobResponse),
         (status = 403, description = "Not the job owner", body = ErrorResponse),
+        (status = 409, description = "A server-side Bakta run is in progress", body = ErrorResponse),
         (status = 404, description = "Job not found",  body = ErrorResponse),
         (status = 500, description = "Database error", body = ErrorResponse),
     ),
@@ -51,6 +96,7 @@ pub async fn save_bakta_job(
     Json(request): Json<SaveBaktaJobRequest>,
 ) -> Result<Json<SaveBaktaJobResponse>, (StatusCode, Json<ErrorResponse>)> {
     authorize_owner(&state, &job_id, &jar, &headers)?;
+    ensure_no_active_server_run(&state, &job_id)?;
 
     // Only count towards the "Bakta jobs started" KPI on the first save for this
     // AI-DB job – subsequent calls are progress-tick upserts of the same job.
@@ -121,6 +167,7 @@ pub async fn get_bakta_job(
     responses(
         (status = 200, description = "State deleted (or never existed)"),
         (status = 403, description = "Not the job owner", body = ErrorResponse),
+        (status = 409, description = "A server-side Bakta run is in progress", body = ErrorResponse),
         (status = 404, description = "Job not found", body = ErrorResponse),
         (status = 500, description = "Database error", body = ErrorResponse),
     ),
@@ -133,6 +180,7 @@ pub async fn delete_bakta_job(
     Path(job_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     authorize_owner(&state, &job_id, &jar, &headers)?;
+    ensure_no_active_server_run(&state, &job_id)?;
 
     state.delete_bakta_job(&job_id).map_err(|e| {
         tracing::error!("Failed to delete bakta state for job {job_id}: {e}");
@@ -186,4 +234,183 @@ pub async fn ingest_bakta_results(
         )
     })?;
     Ok(Json(response))
+}
+
+// ── POST /api/job/:job_id/bakta/run ───────────────────────────────────────────
+
+/// Forward the job's unmatched protein sequences to Bakta, run by the server.
+///
+/// The server creates the Bakta job, polls it, keeps the result file URLs and
+/// – unless `contribute` is false – adds the annotations to the AI-DB
+/// annotations DB (same verification as `…/bakta/ingest`). Follow the run
+/// with `GET /api/job/{job_id}/bakta`; it continues when the client goes away
+/// and after a server restart.
+///
+/// Protein sequences only. `workflow: "baktfold"` is refused while the Bakta
+/// Web API has no Baktfold for protein input.
+#[utoipa::path(
+    post,
+    path = "/api/job/{job_id}/bakta/run",
+    params(("job_id" = String, Path, description = "AI-DB job ID")),
+    request_body = BaktaRunRequest,
+    responses(
+        (status = 202, description = "Run started or queued; follow it with GET /api/job/{job_id}/bakta", body = BaktaJobStateResponse),
+        (status = 403, description = "Not the job owner", body = ErrorResponse),
+        (status = 404, description = "Job not found", body = ErrorResponse),
+        (status = 409, description = "Job not completed yet, or a Bakta run is already in progress", body = ErrorResponse),
+        (status = 422, description = "Nothing to forward, no protein input, or workflow not available", body = ErrorResponse),
+        (status = 429, description = "Too many unfinished Bakta runs of this owner", body = ErrorResponse),
+        (status = 503, description = "Forwarding is not available on this server", body = ErrorResponse),
+    ),
+    tag = "bakta"
+)]
+pub async fn start_bakta_run(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+    Json(request): Json<BaktaRunRequest>,
+) -> Result<(StatusCode, Json<BaktaJobStateResponse>), ApiError> {
+    let owner_id = authorize_owner(&state, &job_id, &jar, &headers)?;
+    let forwarding = state.forwarding();
+    if !forwarding.enabled() {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Forwarding to Bakta is not available on this server",
+        ));
+    }
+    match request.workflow.as_str() {
+        BAKTA_WORKFLOW_BAKTA => {}
+        BAKTA_WORKFLOW_BAKTFOLD => {
+            return Err(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                BAKTFOLD_UNSUPPORTED_MESSAGE,
+            ))
+        }
+        other => {
+            return Err(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Unknown workflow '{other}' (expected 'bakta' or 'baktfold')"),
+            ))
+        }
+    }
+
+    // What would be sent
+    let sequences = {
+        let jobs = state.jobs();
+        let job = jobs
+            .get(&job_id)
+            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("Job not found: {job_id}")))?;
+        if job.status != JobStatus::Completed {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "The job is not completed; Bakta can run once the hash lookup has finished",
+            ));
+        }
+        select_sequences(
+            job.sequences.as_deref().unwrap_or_default(),
+            request.recheck,
+        )
+    };
+    if sequences.is_empty() {
+        let hint = if request.recheck {
+            ""
+        } else {
+            " (matches from the AI-DB annotations DB can be re-checked with recheck: true)"
+        };
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("No unmatched sequences to forward{hint}"),
+        ));
+    }
+    if !looks_like_protein(&sequences) {
+        return Err(api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The server forwards protein sequences only; use the web interface for \
+             nucleotide sequences",
+        ));
+    }
+
+    // One run per job: claim it in this process, then check what is stored
+    if !forwarding.claim(&job_id) {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "A Bakta run for this job is already in progress",
+        ));
+    }
+    let refuse = |error: ApiError| {
+        forwarding.release(&job_id);
+        Err(error)
+    };
+    if let Ok(Some(existing)) = state.load_bakta_job(&job_id) {
+        if existing.is_active() && !is_stale_browser_run(&existing) {
+            let detail = if existing.origin == BAKTA_ORIGIN_SERVER {
+                "A Bakta run for this job is already in progress"
+            } else {
+                "A Bakta run started in the web interface is still in progress for this job"
+            };
+            return refuse(api_error(StatusCode::CONFLICT, detail));
+        }
+    }
+    let active_runs = state.active_server_bakta_runs().unwrap_or_default();
+    let owned = {
+        let jobs = state.jobs();
+        active_runs
+            .iter()
+            .filter(|run| {
+                jobs.get(&run.job_id)
+                    .and_then(|job| job.owner_id.as_deref())
+                    == Some(owner_id.as_str())
+            })
+            .count()
+    };
+    let limit = forwarding.config.max_runs_per_owner;
+    if owned >= limit {
+        return refuse(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "You already have {owned} Bakta runs in progress (limit: {limit}). \
+                 Please wait until one of them has finished."
+            ),
+        ));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let run = StoredBaktaJob {
+        job_id: job_id.clone(),
+        bakta_job_id: String::new(),
+        bakta_secret: String::new(),
+        sequence_type: "protein".to_string(),
+        status: BAKTA_STATUS_INIT.to_string(),
+        progress_label: "Queued".to_string(),
+        progress_percent: 0,
+        result_files_json: None,
+        result_json: None,
+        workflow_mode: request.workflow.clone(),
+        workflow_stage: None,
+        origin: BAKTA_ORIGIN_SERVER.to_string(),
+        submitted_count: Some(sequences.len() as i64),
+        error_message: None,
+        contribute: Some(request.contribute),
+        recheck: Some(request.recheck),
+        ingest: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    if let Err(e) = state.save_bakta_run(&run) {
+        tracing::error!("Failed to save bakta run for job {job_id}: {e}");
+        return refuse(api_error(StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
+    state.record_bakta_job_started_kpi();
+    tracing::info!(
+        "Bakta run for job {job_id} queued: {} sequences, contribute={}",
+        sequences.len(),
+        request.contribute
+    );
+    spawn_claimed(state.clone(), run.clone());
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(BaktaJobStateResponse { state: run }),
+    ))
 }
